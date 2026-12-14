@@ -103,10 +103,12 @@ def _strip_tags(html: str) -> str:
 
 def _detect_category(text: str) -> str:
     from .catalog import CATEGORIES
+    from .scoring import hay_words, kw_hit
     low = (text or "").lower().replace("ё", "е")
+    words = hay_words(low)
     best, best_hits = "valves", 0
     for cat in CATEGORIES:
-        hits = sum(1 for k in cat["keywords"] if k in low)
+        hits = sum(1 for k in cat["keywords"] if kw_hit(k, words, low))
         if hits > best_hits:
             best, best_hits = cat["id"], hits
     return best

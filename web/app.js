@@ -30,7 +30,7 @@ function toast(msg, kind = '', ms = 4200) {
 
 const state = {
   user: null, catalog: null, company: null, draft: null, ai: null, presets: {},
-  tenders: [], filters: { q: '', verdict: '', platform: '', category: '', law: '', stage: '', sort: 'match' },
+  tenders: [], filters: { q: '', verdict: '', platform: '', category: '', law: '', stage: '', sort: 'match', region: '', min_sum: '', max_sum: '', deadline_from: '', deadline_to: '', active: false, offset: 0 },
   tender: null, tab: 'ai', stats: null, activity: null, busy: false, profileStep: 1,
 };
 
@@ -138,7 +138,7 @@ const NAV = [
   { id: 'sources', name: 'Источники данных', ico: '⇄' },
   { sep: 'Настройка' },
   { id: 'profile', name: 'Профиль завода', ico: '⚙' },
-  { id: 'ai', name: 'Настройки ИИ', ico: '✳' },
+  { id: 'ai', name: 'ИИ-аналитик', ico: '✳' },
   { id: 'dopusk', name: 'Проверка допуска', ico: '✓' },
   { id: 'billing', name: 'Тариф и оплата', ico: '₽' },
   { id: 'admin', name: 'Администрирование', ico: '▦', adminOnly: true },
@@ -164,7 +164,7 @@ function renderShell() {
           <span class="dot ${aiOn ? 'on' : 'off'}"></span>
           <div style="line-height:1.3">
             <div style="color:#e6edf9;font-weight:600">${aiOn ? 'ИИ подключён' : 'ИИ в базовом режиме'}</div>
-            <div style="color:#7f92b3;font-size:11px">${aiOn ? esc(state.ai.model || '') : 'ключ не задан'}</div>
+            <div style="color:#7f92b3;font-size:11px">${aiOn ? (state.ai.shared ? 'входит в подписку' : esc(state.ai.model || '')) : (state.ai && state.ai.shared ? 'базовый режим' : 'ключ не задан')}</div>
             ${state.billing ? `<div style="color:${state.billing.left === 0 ? '#f2a4a4' : '#8fa3c4'};font-size:10.5px;margin-top:2px">${esc(state.billing.plan.name)} · разборов ${state.billing.used}/${state.billing.limit}</div>` : ''}
           </div>
         </div>
@@ -182,34 +182,35 @@ function renderShell() {
     </aside>
     <div class="main">
       <div class="topbar">
-        <button class="btn ghost sm" data-act="menu" style="display:none" id="menuBtn">☰</button>
-        <div class="search"><i>⌕</i><input id="globalSearch" placeholder="Поиск по названию, заказчику, номеру или тексту ТЗ…" value="${esc(state.filters.q)}"></div>
+        <button class="btn ghost sm" data-act="menu" style="display:none" id="menuBtn" aria-label="Меню">☰</button>
+        <form class="search" id="sbForm" autocomplete="off" role="search"><svg viewBox="0 0 24 24" class="sb-ico" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg><input id="globalSearch" placeholder="Закупки, заказчики, номер или текст ТЗ" value="${esc(state.filters.q)}" autocomplete="off" spellcheck="false" enterkeyhint="search"><button type="button" class="sb-clear" id="sbClear" title="Очистить" ${state.filters.q ? '' : 'hidden'}>✕</button><kbd>/</kbd><div class="sug" id="sug" hidden></div></form>
         <div class="top-actions">
-          <button class="btn sm" data-act="scan">⟳ Сканировать площадки</button>
-          <button class="btn primary sm" data-act="analyze-new">✳ Проанализировать новые</button>
+          <button class="btn sm" data-act="scan" title="Сканировать площадки">⟳<span class="lbl"> Сканировать площадки</span></button>
+          <button class="btn primary sm" data-act="analyze-new" title="Проанализировать новые">✳<span class="lbl"> Проанализировать новые</span></button>
         </div>
       </div>
       <div class="content" id="content"></div>
     </div>
+    <div class="side-bg" id="sideBg"></div>
   </div>`;
   bindShell();
 }
 
 function bindShell() {
-  $$('.nav-item').forEach((el) => el.addEventListener('click', () => { location.hash = '#/' + el.dataset.nav; }));
-  $('#globalSearch')?.addEventListener('input', (e) => {
-    state.filters.q = e.target.value;
-    if (!location.hash.startsWith('#/tenders')) location.hash = '#/tenders';
-    else renderTendersList();
-  });
+  $$('.nav-item').forEach((el) => el.addEventListener('click', () => { closeSide(); location.hash = '#/' + el.dataset.nav; }));
+  $('#sideBg')?.addEventListener('click', closeSide);
+  bindSearch();
   $$('[data-act]').forEach((el) => el.addEventListener('click', handleAction));
 }
+
+function closeSide() { $('#side')?.classList.remove('open'); document.body.classList.remove('side-open'); }
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && document.body.classList.contains('side-open')) closeSide(); });
 
 async function handleAction(e) {
   const act = e.currentTarget.dataset.act;
   if (act === 'logout') { await api('/logout', { method: 'POST' }); state.user = null; renderLogin(); }
   if (act === 'password') await changePassword();
-  if (act === 'menu') $('#side')?.classList.toggle('open');
+  if (act === 'menu') { const open = !$('#side')?.classList.contains('open'); $('#side')?.classList.toggle('open', open); document.body.classList.toggle('side-open', open); }
   if (act === 'scan') await scanPlatforms();
   if (act === 'analyze-new') await analyzeNew();
 }
@@ -253,7 +254,7 @@ async function renderDashboard() {
         <div class="card-body" style="padding:0">
           ${stats.top.length ? `<div class="table-wrap"><table class="t"><tbody>
             ${stats.top.map((x) => tenderRow(x)).join('')}
-          </tbody></table></div>` : `<div class="empty"><b>Пока нет рекомендаций</b>Запустите анализ ленты — ИИ отберёт подходящие закупки.</div>`}
+          </tbody></table></div></div>` : `<div class="empty"><b>Пока нет рекомендаций</b>Запустите анализ ленты — ИИ отберёт подходящие закупки.</div>`}
         </div>
       </div>
       <div class="card">
@@ -317,104 +318,142 @@ function marginChip(m) {
 function tenderRow(t) {
   const dl = t.days_left;
   const dlCls = dl < 0 ? 'no_go' : dl <= 3 ? 'no_go' : dl <= 7 ? 'consider' : 'plain';
-  return `<tr data-tid="${t.id}">
-    <td style="width:48px">${ring(t.match.score, 'sm')}</td>
-    <td>
+  return `<tr data-tid="${t.id}" class="trow">
+    <td class="c-ring" style="width:48px">${ring(t.match.score, 'sm')}</td>
+    <td class="c-main">
       <div class="t-title">${esc(t.title)}</div>
       <div class="t-sub">${esc(t.platform_short)} · ${esc(t.law)} · ${esc(t.customer)}${t.manual ? ' · <span class="chip brand" style="padding:1px 6px;font-size:10px">вручную</span>' : ''}</div>
     </td>
-    <td class="nowrap num">${money(t.sum)}</td>
-    <td class="nowrap">${marginChip(t.margin)}</td>
-    <td class="nowrap">${verdictChip(t.analysis)}</td>
-    <td class="nowrap"><span class="chip ${dlCls}">${dl < 0 ? 'истёк' : dl + ' дн'}</span></td>
+    <td class="nowrap num c-sum">${money(t.sum)}</td>
+    <td class="nowrap c-mar">${marginChip(t.margin)}</td>
+    <td class="nowrap c-ver">${verdictChip(t.analysis)}</td>
+    <td class="nowrap c-dl"><span class="chip ${dlCls}">${dl < 0 ? 'истёк' : dl + ' дн'}</span></td>
   </tr>`;
 }
 
+let tenderRequest = 0;
 async function renderTenders() {
-  const content = $('#content');
-  content.innerHTML = `<div class="page-head"><div><h2>Лента тендеров</h2><p>Закупки, найденные мониторингом и добавленные вручную</p></div>
-    <div class="spacer"></div><button class="btn primary" data-act="parser">+ Добавить закупку вручную</button></div>
-    <div class="card"><div class="card-body"><div class="skel" style="height:220px"></div></div></div>`;
-  await loadTenders();
-  renderTendersList();
-  content.querySelector('[data-act="parser"]')?.addEventListener('click', openParserModal);
+  $('#content').innerHTML = '<div class="card"><div class="card-body">Загружаем закупки…</div></div>';
+  await refreshTenders();
 }
 
+async function refreshTenders() {
+  const request = ++tenderRequest;
+  const params = new URLSearchParams();
+  for (const [key, value] of Object.entries(state.filters)) {
+    if (value !== '' && value !== false && value != null) params.set(key, String(value));
+  }
+  params.set('limit', '50');
+  try {
+    const result = await api('/tenders?' + params);
+    if (request !== tenderRequest || !location.hash.startsWith('#/tenders')) return;
+    state.tenders = result.items;
+    state.tendersTotal = result.total;
+    renderTendersList();
+  } catch (e) { if (request === tenderRequest) toast(e.message, 'err'); }
+}
+
+// Other screens use this to refresh the locally cached list.
 async function loadTenders() {
-  const q = new URLSearchParams();
-  if (state.filters.q) q.set('q', state.filters.q);
-  if (state.filters.sort) q.set('sort', state.filters.sort);
-  const res = await api('/tenders?' + q.toString());
+  const res = await api('/tenders?limit=200&sort=' + encodeURIComponent(state.filters.sort));
   state.tenders = res.items;
   updateBadges();
 }
-
 function updateBadges() {
   const un = state.tenders.filter((t) => !t.analysis).length;
-  const go = state.tenders.filter((t) => t.analysis?.verdict === 'go').length;
   const set = (id, v) => { const el = document.querySelector(`[data-badge="${id}"]`); if (el) { el.textContent = v; el.style.display = v ? '' : 'none'; } };
-  set('tenders', state.tenders.length);
-  set('dashboard', un || '');
-  const nav = document.querySelector('[data-nav="dashboard"] .badge');
-  if (nav && go) { nav.textContent = go; nav.style.display = ''; }
+  set('tenders', state.tenders.length); set('dashboard', un || '');
+}
+function renderTendersList() {
+  const f = state.filters, items = state.tenders, total = state.tendersTotal || 0;
+  const content = $('#content');
+  const cats = state.catalog?.categories || [], plats = state.catalog?.platforms || [], stages = state.catalog?.stages || [];
+  const option = (value, label, current) => `<option value="${esc(value)}" ${current === value ? 'selected' : ''}>${esc(label)}</option>`;
+  content.innerHTML = `
+    <div class="page-head tender-heading"><div><div class="eyebrow">РАБОЧЕЕ ПРОСТРАНСТВО / ЗАКУПКИ</div><h2>Поиск закупок</h2><p>Ищите подходящие тендеры в вашей ленте и берите их в работу</p></div>
+      <div class="spacer"></div><button class="btn" data-act="clean">Очистить ленту</button><button class="btn" data-act="parser">+ Добавить закупку</button></div>
+    <form id="tenderFilters" class="search-panel">
+      <div class="search-panel-top"><div><h3>Найдите свою закупку</h3><p>Поиск по названию, заказчику, номеру, ОКПД2 и тексту ТЗ</p></div><span class="search-mark">⌕</span></div>
+      <div class="tender-query"><input name="q" value="${esc(f.q)}" placeholder="Например, поставка оборудования или номер закупки" aria-label="Поисковый запрос"><button class="btn primary" type="submit">Найти закупки</button></div>
+      <div class="filter-grid">
+        <label>Закон<select name="law">${option('', 'Все закупки', f.law)}${option('44-ФЗ','44-ФЗ',f.law)}${option('223-ФЗ','223-ФЗ',f.law)}${option('коммерч.','Коммерческие',f.law)}</select></label>
+        <label>Регион<input name="region" value="${esc(f.region)}" placeholder="Название региона"></label>
+        <label>Цена от, ₽<input name="min_sum" type="number" min="0" value="${esc(f.min_sum)}" placeholder="Любая"></label>
+        <label>Цена до, ₽<input name="max_sum" type="number" min="0" value="${esc(f.max_sum)}" placeholder="Любая"></label>
+        <label>Подача с<input name="deadline_from" type="date" value="${esc(f.deadline_from)}"></label>
+        <label>Подача до<input name="deadline_to" type="date" value="${esc(f.deadline_to)}"></label>
+      </div>
+      <details class="more-filters"><summary>Дополнительные фильтры</summary><div class="filter-grid extra-filters">
+        <label>Площадка<select name="platform">${option('','Все площадки',f.platform)}${plats.map(p => option(p.id,p.short,f.platform)).join('')}</select></label>
+        <label>Категория<select name="category">${option('','Все категории',f.category)}${cats.map(c => option(c.id,c.name,f.category)).join('')}</select></label>
+        <label>Этап работы<select name="stage">${option('','Все этапы',f.stage)}${stages.map(s => option(s.id,s.name,f.stage)).join('')}</select></label>
+        <label>Вердикт<select name="verdict">${option('','Все',f.verdict)}${option('go','Идём',f.verdict)}${option('consider','Спорно',f.verdict)}${option('no_go','Не идём',f.verdict)}${option('unanalyzed','Без анализа',f.verdict)}</select></label>
+      </div></details>
+      <div class="filter-bottom"><label class="check-label"><input type="checkbox" name="active" ${f.active ? 'checked' : ''}> Только с открытым сроком подачи</label><button type="button" class="reset-filters" data-reset>Сбросить фильтры</button></div>
+    </form>
+    <div class="results-head"><div><h3>Найдено закупок: ${total.toLocaleString('ru-RU')}</h3><p>Поиск среди загруженных и добавленных вами закупок</p></div><label>Сортировать <select data-sort>${option('match','По соответствию',f.sort)}${option('deadline','По сроку подачи',f.sort)}${option('sum','По сумме',f.sort)}${option('margin','По марже',f.sort)}</select></label></div>
+    <div class="tender-results">${items.length ? items.map(t => `<article class="tender-card" data-tid="${t.id}" tabindex="0" role="link" aria-label="Открыть закупку ${esc(t.title)}">
+      <div class="tender-card-main"><div class="tender-meta"><span class="law-tag">${esc(t.law || 'Закупка')}</span><span>${esc(t.platform_short || '')}</span><span>№ ${esc(t.ext_id || '—')}</span></div><h3>${esc(t.title || 'Без названия')}</h3><div class="tender-customer">${esc(t.customer || 'Заказчик не указан')}</div><div class="tender-location">⌖ ${esc(t.region || 'Регион не указан')} · ${esc(t.stage_name || '')}</div><div style="display:flex;gap:8px;align-items:center;margin-top:10px">${verdictChip(t.analysis)} <span class="tiny muted">Маржа</span> ${marginChip(t.margin)}</div></div>
+      <div class="tender-card-side"><div><small>Начальная цена</small><strong>${t.sum ? moneyFull(t.sum) : 'Не указана'}</strong></div><div><small>Окончание подачи</small><b>${esc(dt(t.deadline))}</b></div><div class="tender-match">${ring(t.match.score, 'sm')} <span>соответствие<br><b>${t.match.score}%</b></span></div></div></article>`).join('') : '<div class="card empty"><b>Ничего не найдено</b>Попробуйте изменить запрос или сбросить фильтры. Новые закупки можно добавить вручную или загрузить из настроенных источников.</div>'}</div>
+    <div class="pagination"><button class="btn sm" data-page="prev" ${f.offset <= 0 ? 'disabled' : ''}>← Назад</button><span>${total ? f.offset + 1 : 0}–${Math.min(f.offset + items.length, total)} из ${total}</span><button class="btn sm" data-page="next" ${f.offset + items.length >= total ? 'disabled' : ''}>Далее →</button></div>`;
+  const form = $('#tenderFilters', content);
+  form.addEventListener('submit', e => {
+    e.preventDefault(); const data = new FormData(form);
+    for (const key of ['q','law','region','min_sum','max_sum','deadline_from','deadline_to','platform','category','stage','verdict']) f[key] = String(data.get(key) || '').trim();
+    f.active = data.has('active'); f.offset = 0;
+    $('#globalSearch').value = f.q; refreshTenders();
+  });
+  $('[data-reset]', content).addEventListener('click', () => {
+    Object.assign(f, {q:'', verdict:'', platform:'', category:'', law:'', stage:'', region:'', min_sum:'', max_sum:'', deadline_from:'', deadline_to:'', active:false, offset:0, sort:'match'});
+    $('#globalSearch').value = ''; refreshTenders();
+  });
+  $('[data-sort]', content).addEventListener('change', e => { f.sort = e.target.value; f.offset = 0; refreshTenders(); });
+  $$('[data-page]', content).forEach(el => el.addEventListener('click', () => { f.offset = Math.max(0, f.offset + (el.dataset.page === 'next' ? 50 : -50)); refreshTenders(); }));
+  content.querySelector('[data-act="parser"]')?.addEventListener('click', openParserModal);
+  $$('[data-tid]', content).forEach(el => { el.addEventListener('click', () => { location.hash = '#/tender/' + el.dataset.tid; }); el.addEventListener('keydown', e => { if (e.key === 'Enter') el.click(); }); });
+  content.querySelector('[data-act="clean"]')?.addEventListener('click', openCleanModal);
+  bindCommon(content);
 }
 
-function renderTendersList() {
-  const f = state.filters;
-  const items = state.tenders.filter((t) => {
-    if (f.q) {
-      const q = f.q.toLowerCase();
-      const hay = [t.title, t.customer, t.ext_id, t.tz_text, t.region].join(' ').toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    if (f.platform && t.platform !== f.platform) return false;
-    if (f.category && t.category !== f.category) return false;
-    if (f.law && t.law !== f.law) return false;
-    if (f.stage && t.stage !== f.stage) return false;
-    if (f.verdict === 'unanalyzed' && t.analysis) return false;
-    if (f.verdict && f.verdict !== 'unanalyzed' && t.analysis?.verdict !== f.verdict) return false;
-    return true;
-  });
-  const content = $('#content');
-  const cats = state.catalog?.categories || [];
-  const plats = state.catalog?.platforms || [];
-  const stages = state.catalog?.stages || [];
-  const vBtn = (id, label, count) => `<button class="chip-btn ${f.verdict === id ? 'active' : ''}" data-v="${id}">${label}${count != null ? ` <span style="opacity:.65">${count}</span>` : ''}</button>`;
-  const cnt = (fn) => state.tenders.filter(fn).length;
-
-  content.innerHTML = `
-  <div class="page-head"><div><h2>Лента тендеров</h2><p>${state.tenders.length} закупок в базе · показано ${items.length}</p></div>
-    <div class="spacer"></div>
-    <button class="btn" data-act="parser">+ Добавить по ссылке/ТЗ</button>
-  </div>
-  <div class="card">
-    <div class="filters">
-      <div class="chips-row">
-        ${vBtn('', 'Все', state.tenders.length)}
-        ${vBtn('go', 'Идём', cnt((t) => t.analysis?.verdict === 'go'))}
-        ${vBtn('consider', 'Спорно', cnt((t) => t.analysis?.verdict === 'consider'))}
-        ${vBtn('no_go', 'Не идём', cnt((t) => t.analysis?.verdict === 'no_go'))}
-        ${vBtn('unanalyzed', 'Без анализа', cnt((t) => !t.analysis))}
-      </div>
-      <div style="flex:1"></div>
-      <select data-f="platform"><option value="">Все площадки</option>${plats.map((p) => `<option value="${p.id}" ${f.platform === p.id ? 'selected' : ''}>${esc(p.short)}</option>`).join('')}</select>
-      <select data-f="category"><option value="">Все категории</option>${cats.map((c) => `<option value="${c.id}" ${f.category === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>
-      <select data-f="law"><option value="">Все законы</option><option ${f.law === '44-ФЗ' ? 'selected' : ''}>44-ФЗ</option><option ${f.law === '223-ФЗ' ? 'selected' : ''}>223-ФЗ</option><option value="коммерч." ${f.law === 'коммерч.' ? 'selected' : ''}>Коммерческие</option></select>
-      <select data-f="stage"><option value="">Все этапы</option>${stages.map((s) => `<option value="${s.id}" ${f.stage === s.id ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select>
-      <select data-f="sort"><option value="match" ${f.sort === 'match' ? 'selected' : ''}>Сортировка: соответствие</option><option value="deadline" ${f.sort === 'deadline' ? 'selected' : ''}>Дедлайн</option><option value="sum" ${f.sort === 'sum' ? 'selected' : ''}>Сумма</option><option value="margin" ${f.sort === 'margin' ? 'selected' : ''}>Маржа</option></select>
-    </div>
-    ${items.length ? `<div class="table-wrap"><table class="t">
-      <thead><tr><th></th><th>Закупка</th><th>Сумма</th><th>Маржа</th><th>Вердикт ИИ</th><th>Дедлайн</th></tr></thead>
-      <tbody>${items.map(tenderRow).join('')}</tbody></table></div>`
-      : `<div class="empty"><b>Ничего не найдено</b>Измените фильтры или запустите сканирование площадок.</div>`}
-  </div>`;
-  $$('[data-v]', content).forEach((b) => b.addEventListener('click', () => { state.filters.verdict = b.dataset.v; renderTendersList(); }));
-  $$('[data-f]', content).forEach((s) => s.addEventListener('change', () => {
-    state.filters[s.dataset.f] = s.value;
-    if (s.dataset.f === 'sort') loadTenders().then(renderTendersList); else renderTendersList();
-  }));
-  content.querySelector('[data-act="parser"]')?.addEventListener('click', openParserModal);
-  bindCommon(content);
+async function openCleanModal() {
+  let info;
+  try { info = await api('/tenders/cleanup'); } catch (e) { toast(e.message, 'err'); return; }
+  const wrap = document.createElement('div');
+  wrap.style.cssText = 'position:fixed;inset:0;background:rgba(15,23,42,.45);z-index:1000;display:flex;align-items:center;justify-content:center;padding:16px';
+  const draw = (d) => {
+    const c = d.counts || {}, s = d.settings || {};
+    wrap.innerHTML = `<div class="card" style="max-width:520px;width:100%;margin:0"><div class="card-head">🧹 Очистка ленты<span style="margin-left:auto;cursor:pointer" data-x>✕</span></div><div class="card-body">
+      <label style="display:flex;gap:10px;align-items:flex-start;margin-bottom:14px;cursor:pointer">
+        <input type="checkbox" data-auto ${s.enabled ? 'checked' : ''} style="width:auto;margin-top:3px">
+        <span><b>Автоочистка просроченных</b><br><span class="tiny muted">Закупки, у которых закончился срок подачи заявок, удаляются сами после каждого сбора. Закупки в работе (готовим заявку, подана, выигран, проигран) не трогаем.</span></span></label>
+      <div style="display:grid;gap:8px">
+        <button class="btn" data-mode="expired" ${c.expired ? '' : 'disabled'}>Удалить просроченные — ${c.expired || 0}</button>
+        <button class="btn" data-mode="new" ${c.new ? '' : 'disabled'}>Удалить все не взятые в работу — ${c.new || 0}</button>
+        <div class="tiny muted">«Новые», «На проверке» и «Отклонённые». Автопоиск не вернёт их обратно, а новые закупки продолжат приходить.</div>
+      </div></div></div>`;
+    wrap.querySelector('[data-x]').onclick = () => wrap.remove();
+    wrap.querySelector('[data-auto]').onchange = async (e) => {
+      try {
+        const r = await api('/tenders/cleanup', { method: 'PUT', body: JSON.stringify({ enabled: e.target.checked }) });
+        toast(e.target.checked ? `Автоочистка включена${r.removed ? ', удалено просроченных: ' + r.removed : ''}` : 'Автоочистка выключена', 'ok');
+        draw(r); if (r.removed) { await refreshTenders(); document.body.appendChild(wrap); }
+      } catch (err) { toast(err.message, 'err'); }
+    };
+    wrap.querySelectorAll('[data-mode]').forEach((b) => b.onclick = async () => {
+      const mode = b.dataset.mode;
+      if (mode === 'new' && !confirm('Удалить все закупки, которые не взяты в работу?')) return;
+      b.disabled = true;
+      try {
+        const r = await api('/tenders/clear', { method: 'POST', body: JSON.stringify({ mode }) });
+        toast(`Удалено закупок: ${r.removed}`, 'ok');
+        await refreshTenders(); document.body.appendChild(wrap);
+        draw({ settings: s, counts: r.counts });
+      } catch (err) { toast(err.message, 'err'); b.disabled = false; }
+    });
+  };
+  wrap.addEventListener('click', (e) => { if (e.target === wrap) wrap.remove(); });
+  document.body.appendChild(wrap);
+  draw(info);
 }
 
 /* ================= TENDER DETAIL ================= */
@@ -468,7 +507,7 @@ async function renderTender(id) {
   <div class="split">
     <div class="card">
       <div class="tabs" id="tabs">
-        ${[['ai', 'ИИ-заключение'], ['tz', 'ТЗ и требования'], ['money', 'Экономика'], ['docs', 'Документы'], ['log', 'История']]
+        ${[['ai', 'ИИ-заключение'], ['tz', 'ТЗ и требования'], ['money', 'Экономика'], ['intel', '⚔ Конкуренты и цена'], ['docs', 'Документы'], ['log', 'История']]
       .map(([k, n]) => `<div class="tab ${state.tab === k ? 'active' : ''}" data-tab="${k}">${n}</div>`).join('')}
       </div>
       <div class="card-body" id="tabBody"></div>
@@ -516,6 +555,8 @@ function renderTab(id) {
   const a = t.analysis;
   const body = $('#tabBody');
   if (!body) return;
+
+  if (state.tab === 'intel') { renderIntel(id, body); return; }
 
   if (state.tab === 'ai') {
     body.innerHTML = `
@@ -773,7 +814,7 @@ function f(path, label, opts = {}) {
   return `<div class="field ${opts.full ? 'full' : ''}"><label>${label}</label><input type="${type}" data-f="${path}" value="${esc(val)}" placeholder="${esc(opts.placeholder || '')}" ${opts.step ? `step="${opts.step}"` : ''}>${opts.hint ? `<div class="hint">${opts.hint}</div>` : ''}</div>`;
 }
 
-function renderProfileStep() {
+function renderProfileStepBase() {
   const d = state.draft;
   const body = $('#stepBody');
   const step = state.profileStep;
@@ -801,13 +842,18 @@ function renderProfileStep() {
   if (step === 2) {
     body.innerHTML = `<div class="card"><div class="card-body">
       <b>Направления производства</b><p class="tiny muted" style="margin:4px 0 12px">Отметьте, что производите. ИИ использует это для отбора по ОКПД2 и ключевым словам в ТЗ.</p>
-      <div class="checks">
-        ${cats.map((c) => `<div class="check-card ${(d.categories || []).includes(c.id) ? 'on' : ''}" data-cat="${c.id}">
+      <input id="catSearch" placeholder="Поиск направления: мебель, клининг, кабель, продукты…" style="width:100%;padding:9px 11px;border:1px solid var(--line);border-radius:9px;outline:none;margin-bottom:10px">
+      <div class="tiny muted" style="margin-bottom:8px">Выбрано: <b id="catCount">${(d.categories || []).length}</b> из ${cats.length}. Нет вашей ниши — просто опишите продукцию ниже, поиск построится по ней.</div>
+      ${[...new Set(cats.map((c) => c.group || 'Прочее'))].map((g) => `<div class="cat-group" data-group="${esc(g)}">
+        <b style="display:block;font-size:13px;margin:12px 0 6px">${esc(g)}</b>
+        <div class="checks">
+        ${cats.filter((c) => (c.group || 'Прочее') === g).map((c) => `<div class="check-card ${(d.categories || []).includes(c.id) ? 'on' : ''}" data-cat="${c.id}" data-search="${esc((c.name + ' ' + (c.queries || []).join(' ')).toLowerCase())}">
           <input type="checkbox" ${(d.categories || []).includes(c.id) ? 'checked' : ''} style="margin-top:2px">
           <div><b>${esc(c.name)}</b><small>ОКПД2: ${c.okpd.slice(0, 3).join(', ')}</small></div></div>`).join('')}
-      </div>
+        </div></div>`).join('')}
       <div class="divider"></div>
       ${f('products', 'Конкретная продукция (через запятую)', { full: true, type: 'textarea', placeholder: 'задвижки чугунные Ду 50–300, затворы дисковые, краны шаровые, фланцы' })}
+      <div id="autoQueries"></div>
       <div class="divider"></div>
       <b style="font-size:13px">Коды ОКПД2</b>
       <p class="tiny muted" style="margin:3px 0 6px">Добавляйте свои коды — совпадение ОКПД2 даёт максимальный вес в скоринге.</p>
@@ -831,6 +877,13 @@ function renderProfileStep() {
       el.classList.toggle('on');
       const cb = el.querySelector('input'); if (cb) cb.checked = arr.includes(id);
     }));
+    const cc = document.getElementById('catCount');
+    $$('[data-cat]').forEach((el) => el.addEventListener('click', () => { if (cc) cc.textContent = (state.draft.categories || []).length; }));
+    document.getElementById('catSearch')?.addEventListener('input', (ev) => {
+      const q = ev.target.value.trim().toLowerCase();
+      $$('[data-cat]').forEach((el) => { el.style.display = !q || el.dataset.search.includes(q) ? '' : 'none'; });
+      $$('.cat-group').forEach((g) => { g.style.display = [...g.querySelectorAll('[data-cat]')].some((el) => el.style.display !== 'none') ? '' : 'none'; });
+    });
     [['okpd', 'okpdIn'], ['certificates', 'certIn'], ['licenses', 'licIn']].forEach(([key, inputId]) => {
       const add = () => {
         const el = $('#' + inputId); const v = el.value.trim(); if (!v) return;
@@ -944,7 +997,12 @@ async function saveProfile() {
     }
     const res = await api('/company', { method: 'PUT', body: JSON.stringify(draft) });
     state.company = res.company;
-    toast('Профиль сохранён — пересчитываю оценки закупок', 'ok');
+    if (res.autosearch_started) {
+      toast(`Профиль сохранён. Ищу закупки по ${res.queries.length} запросам — новые появятся в ленте через пару минут`, 'ok', 7000);
+      setTimeout(async () => { try { await loadTenders(); if (location.hash.startsWith('#/tenders')) await refreshTenders(); } catch (e) { /* тихо */ } }, 45000);
+    } else {
+      toast('Профиль сохранён — пересчитываю оценки закупок', 'ok');
+    }
     await loadTenders();
     renderShell();
     location.hash = '#/tenders';
@@ -957,15 +1015,40 @@ async function renderAiSettings() {
   state.ai = settings;
   const presets = state.presets;
   const content = $('#content');
+  if (settings.shared) {
+    content.innerHTML = `
+  <div class="page-head"><div><h2>ИИ-аналитик</h2><p>ИИ уже подключён — ничего настраивать не нужно</p></div>
+    <div class="spacer"></div><button class="btn primary" data-save>Сохранить</button></div>
+  <div class="split">
+    <div class="card"><div class="card-body stack">
+      <div style="display:flex;gap:9px;align-items:center"><span class="dot ${settings.api_key_set ? 'on' : 'off'}"></span>
+        <b>${settings.api_key_set ? 'ИИ-аналитик работает' : 'ИИ-аналитик временно недоступен'}</b></div>
+      <div class="tiny muted">${settings.api_key_set
+        ? 'Сервис сам читает ТЗ, ищет «заточки» под конкретного поставщика, оценивает конкуренцию и даёт рекомендацию «идти / не идти». Ключи и подключения не нужны — всё входит в подписку.'
+        : 'Пока работает базовый режим: подбор, проверка требований и расчёт маржи. Полный ИИ-разбор включится автоматически — от вас ничего не требуется.'}</div>
+      <div class="form-grid" style="margin-top:6px">
+        <div class="field"><label>Порог автоанализа (%)</label><input id="aThr" type="number" min="0" max="100" value="${settings.match_threshold}">
+          <div class="hint">ИИ разбирает закупки, которые подходят вашему заводу не меньше чем на этот процент.</div></div>
+        <div class="field full"><label style="display:flex;align-items:center;gap:8px"><input type="checkbox" id="aAuto" ${settings.auto_analyze ? 'checked' : ''} style="width:auto"> Автоматически разбирать новые подходящие закупки</label></div>
+      </div>
+    </div></div>
+  </div>`;
+    $('[data-save]').addEventListener('click', async () => {
+      await api('/ai/settings', { method: 'PUT', body: JSON.stringify({ match_threshold: +$('#aThr').value, auto_analyze: $('#aAuto').checked }) });
+      toast('Сохранено', 'ok');
+      state.ai = (await api('/ai/settings')).settings;
+    });
+    return;
+  }
   content.innerHTML = `
-  <div class="page-head"><div><h2>Настройки ИИ</h2><p>Подключите модель — и анализ ТЗ станет полноценным заключением аналитика, а не шаблоном</p></div>
+  <div class="page-head"><div><h2>Настройки ИИ</h2><p>Подключение общее для всего сервиса: ключ вводите только вы, клиенты пользуются им автоматически</p></div>
     <div class="spacer"></div><button class="btn" data-test>Проверить подключение</button><button class="btn primary" data-save>Сохранить</button></div>
   <div class="split">
     <div class="card"><div class="card-body">
       <b>Модель</b>
       <div class="form-grid" style="margin-top:12px">
         <div class="field"><label>Провайдер</label>
-          <select id="aProvider">${Object.entries(presets).map(([k, v]) => `<option value="${k}" ${settings.provider === k ? 'selected' : ''}>${esc({ openai: 'OpenAI', deepseek: 'DeepSeek', openrouter: 'OpenRouter (агрегатор)', anthropic: 'Anthropic', gigachat: 'GigaChat (Сбер)', custom: 'Свой / self-hosted' }[k] || k)}</option>`).join('')}</select>
+          <select id="aProvider">${Object.entries(presets).map(([k, v]) => `<option value="${k}" ${settings.provider === k ? 'selected' : ''}>${esc({ openai: 'OpenAI', deepseek: 'DeepSeek', openrouter: 'OpenRouter (агрегатор)', anthropic: 'Anthropic', gemini: 'Google Gemini', gigachat: 'GigaChat (Сбер)', custom: 'Свой / self-hosted' }[k] || k)}</option>`).join('')}</select>
           <div class="hint">OpenRouter удобен: один ключ даёт доступ к Claude, GPT, Gemini, Qwen.</div>
         </div>
         <div class="field"><label>Модель</label><input id="aModel" list="modelList" value="${esc(settings.model || '')}">
@@ -989,6 +1072,7 @@ async function renderAiSettings() {
       <div class="card"><div class="card-head">Где взять ключ</div><div class="card-body tiny muted" style="display:grid;gap:7px">
         <div><b style="color:var(--ink)">OpenAI</b> — platform.openai.com → API keys</div>
         <div><b style="color:var(--ink)">DeepSeek</b> — platform.deepseek.com (самое дешёвое для объёмов)</div>
+        <div><b style="color:var(--ink)">Google Gemini</b> — aistudio.google.com/apikey</div>
         <div><b style="color:var(--ink)">OpenRouter</b> — openrouter.ai/keys (Claude/GPT/Gemini одним ключом)</div>
         <div><b style="color:var(--ink)">Anthropic</b> — console.anthropic.com</div>
         <div><b style="color:var(--ink)">GigaChat</b> — требует OAuth-авторизацию, для РФ-контура</div>
@@ -1111,7 +1195,7 @@ async function analyzeNew() {
 
 
 /* ================= SOURCES (реальный сбор данных) ================= */
-async function renderSources() {
+async function renderSourcesBase() {
   const content = $('#content');
   content.innerHTML = `<div class="page-head"><div><h2>Источники данных</h2><p>Реальный сбор закупок: ЕИС, выгрузки ЭТП, API площадок</p></div></div>
     <div class="card"><div class="card-body"><div class="skel" style="height:220px"></div></div></div>`;
@@ -1471,8 +1555,8 @@ async function renderBilling() {
     <div class="kpi ${b.days_left !== null && b.days_left <= 3 ? 'warn' : ''}"><div class="lbl">${b.plan.id === 'trial' ? 'Пробный доступ до' : 'Оплачено до'}</div>
       <div class="val" style="font-size:20px">${(b.plan.id === 'trial' ? b.trial_until : b.plan_until || '').slice(0, 10) || '—'}</div>
       <div class="sub">${b.days_left === null ? '' : 'осталось дней: ' + b.days_left}</div></div>
-    <div class="kpi"><div class="lbl">Оплата</div><div class="val" style="font-size:19px">по счёту</div>
-      <div class="sub">для юрлиц и ИП, активация в день оплаты</div></div>
+    <div class="kpi"><div class="lbl">Оплата</div><div class="val" style="font-size:19px">${b.online_enabled ? 'ЮKassa' : 'по счёту'}</div>
+      <div class="sub">${b.online_enabled ? 'Онлайн-оплата через ЮKassa' : 'Подтверждение администратором'}</div></div>
   </div>
 
   <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:14px;margin-bottom:18px">
@@ -1487,7 +1571,7 @@ async function renderBilling() {
             ${(p.features || []).map((f) => `<div style="display:flex;gap:6px"><span style="color:var(--ok);font-weight:800">✓</span><span>${esc(f)}</span></div>`).join('')}
           </div>
           <div style="display:flex;gap:6px;margin-top:10px">
-            <button class="btn primary sm" data-pay="${p.id}:month" style="flex:1">Оплатить</button>
+            <button class="btn primary sm" data-pay="${p.id}:month" style="flex:1">${b.online_enabled ? 'Оплатить онлайн' : 'Выставить счёт'}</button>
             <button class="btn sm" data-pay="${p.id}:year" title="Год со скидкой">Год</button>
           </div>
         </div>
@@ -1504,8 +1588,8 @@ async function renderBilling() {
             <td class="tiny nowrap">${esc((p.created_at || '').slice(0, 10))}</td>
             <td class="tiny">${esc(p.plan)} · ${p.period === 'year' ? 'год' : 'месяц'}</td>
             <td class="num">${money(p.amount)}</td>
-            <td><span class="pill" style="background:${p.status === 'paid' ? '#e7f7ee' : '#fff4e0'};color:${p.status === 'paid' ? 'var(--ok)' : '#b26a00'}">${p.status === 'paid' ? 'оплачен' : 'ожидает оплаты'}</span></td>
-            <td class="tiny muted">${p.status === 'paid' ? 'доступ активен' : 'счёт выставлен'}</td></tr>`).join('')
+            <td><span class="pill" style="background:${p.status === 'paid' ? '#e7f7ee' : '#fff4e0'};color:${p.status === 'paid' ? 'var(--ok)' : '#b26a00'}">${p.status === 'paid' ? 'оплачен' : p.status === 'canceled' ? 'отменён' : 'ожидает оплаты'}</span></td>
+            <td class="tiny muted">${p.status === 'paid' ? 'доступ активен' : p.method === 'card' && p.status === 'pending' && p.provider_id ? `<button class="btn sm" data-check-payment="${p.id}">Проверить оплату</button>` : p.method === 'card' ? 'ЮKassa' : 'счёт выставлен'}</td></tr>`).join('')
             : '<tr><td colspan="5"><div class="empty">Счетов пока нет</div></td></tr>'}</tbody>
         </table></div>
       </div>
@@ -1520,13 +1604,28 @@ async function renderBilling() {
     </div>
   </div>`;
 
+  $$('[data-check-payment]').forEach(btn => btn.addEventListener('click', async () => {
+    btn.disabled = true;
+    try {
+      const result = await api('/billing/payments/' + btn.dataset.checkPayment + '/check', {method:'POST'});
+      toast(result.status === 'paid' ? 'Оплата подтверждена, тариф активирован' : result.status === 'canceled' ? 'Платёж отменён' : 'Платёж ещё не подтверждён');
+      await renderBilling();
+    } catch (e) { toast(e.message, 'err'); btn.disabled = false; }
+  }));
+
   $$('[data-pay]').forEach((btn) => btn.addEventListener('click', async () => {
     const [plan, period] = btn.dataset.pay.split(':');
     btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>';
     try {
-      const r = await api('/billing/invoice', { method: 'POST', body: JSON.stringify({ plan, period }) });
-      showInvoice(r.invoice, r.payment);
-      await renderBilling();
+      if (b.online_enabled) {
+        const r = await api('/billing/pay', { method: 'POST', body: JSON.stringify({ plan, period }) });
+        if (!r.ok) throw new Error(r.message || 'Оплата недоступна');
+        location.assign(r.confirmation_url);
+      } else {
+        const r = await api('/billing/invoice', { method: 'POST', body: JSON.stringify({ plan, period }) });
+        showInvoice(r.invoice, r.payment);
+        await renderBilling();
+      }
     } catch (e) { toast(e.message, 'err', 8000); btn.disabled = false; }
   }));
 }
@@ -1602,7 +1701,7 @@ function renderLeadsCard(data) {
   </div>`;
 }
 
-async function renderAdmin() {
+async function renderAdminBase() {
   const content = $('#content');
   content.innerHTML = `<div class="page-head"><div><h2>Администрирование</h2><p>Пользователи, доступы и регистрация</p></div></div>
     <div class="card"><div class="card-body"><div class="skel" style="height:260px"></div></div></div>`;
@@ -1683,6 +1782,12 @@ async function renderAdmin() {
         <div class="field" style="margin-top:8px"><label>Корр. счёт</label><input id="blCorr" value="${esc(d.billing.corr_account || '')}"></div>
         <button class="btn primary" data-save-billing style="margin-top:12px">Сохранить реквизиты</button>
         <div class="tiny muted" style="margin-top:9px">Попадут в счёт, который клиент получит на оплату. Пока не заполнены — в счёте стоит пометка «не заполнено».</div>
+        <div class="card-head" style="margin:16px 0 0;padding:0 0 8px;border-bottom:1px solid var(--line);font-size:13px">Публичные реквизиты для ЮKassa</div>
+        <p class="tiny muted">Эти данные увидят все посетители страницы документов. Указывайте только то, что готовы опубликовать. Секретные ключи сюда не вводите.</p>
+        <div class="field"><label>ФИО или наименование исполнителя</label><input id="publicName" value="${esc(d.billing.public_name || '')}" placeholder="ФИО самозанятого"></div>
+        <div class="field"><label>Публичный ИНН</label><input id="publicInn" inputmode="numeric" maxlength="12" value="${esc(d.billing.public_inn || '')}" placeholder="12 цифр"></div>
+        <button class="btn primary" data-save-public>Опубликовать реквизиты</button>
+        <div class="tiny muted" style="margin-top:9px">Проверить: <a href="/legal" target="_blank" rel="noopener">страница документов ↗</a>. Чтобы убрать данные, очистите поля и сохраните.</div>
         <div class="card-head" style="margin:16px 0 0;padding:0 0 8px;border-bottom:1px solid var(--line);font-size:13px">Контакты на сайте</div>
         <div class="grid" style="grid-template-columns:1fr 1fr;gap:8px;margin-top:10px">
           <div class="field"><label>E-mail</label><input id="blEmail" value="${esc(d.billing.contact_email || '')}" placeholder="sales@example.ru"></div>
@@ -1761,6 +1866,14 @@ function bindAdmin() {
       toast('Реквизиты сохранены — они появятся в счетах', 'ok');
     } catch (e) { toast(e.message, 'err'); }
   });
+  $('[data-save-public]')?.addEventListener('click', async () => {
+    try {
+      await api('/admin/billing', { method: 'PUT', body: JSON.stringify({
+        public_name: $('#publicName').value.trim(), public_inn: $('#publicInn').value.trim(),
+      }) });
+      toast('Публичные реквизиты сохранены. Проверьте страницу документов.', 'ok');
+    } catch (e) { toast(e.message, 'err'); }
+  });
   $('[data-save-contacts]')?.addEventListener('click', async () => {
     try {
       await api('/admin/billing', { method: 'PUT', body: JSON.stringify({
@@ -1793,6 +1906,7 @@ function bindAdmin() {
 /* ================= ROUTER / BOOT ================= */
 async function route() {
   if (!state.user) return renderLogin();
+  closeSide();
   const hash = (location.hash || '').replace(/^#\/?/, '') || 'dashboard';
   const [view, arg] = hash.split('/');
   $$('.nav-item').forEach((el) => el.classList.toggle('active', el.dataset.nav === (view === 'tender' ? 'tenders' : view)));
@@ -1829,3 +1943,376 @@ document.addEventListener('DOMContentLoaded', async () => {
   try { const r = await api('/me'); state.user = r.user; await boot(true); }
   catch (e) { renderLogin(wantRegister ? 'register' : 'login'); }
 });
+
+
+/* ================= АВТОПОИСК ПО ПРОФИЛЮ ================= */
+const AS_INPUT = 'flex:1;padding:9px 11px;border:1px solid var(--line);border-radius:9px;outline:none';
+function asWhen(iso) {
+  if (!iso) return 'ещё не запускался';
+  const d = new Date(iso); if (isNaN(d)) return iso;
+  return d.toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+}
+
+async function renderProfileStep() {
+  renderProfileStepBase();
+  if (state.profileStep !== 2) return;
+  const box = document.getElementById('autoQueries');
+  if (!box) return;
+  const refresh = async () => {
+    collectDraft();
+    const d = state.draft || {};
+    let p;
+    try { p = await api('/autosearch/preview', { method: 'POST', body: JSON.stringify({ products: d.products || '', categories: d.categories || [], okpd: d.okpd || [] }) }); }
+    catch (e) { box.innerHTML = ''; return; }
+    const custom = new Set((p.custom_queries || []).map((x) => x.toLowerCase()));
+    box.innerHTML = `<div class="divider"></div>
+      <b style="font-size:13px">🔎 Что будем искать автоматически</b>
+      <p class="tiny muted" style="margin:3px 0 6px">Фразы собраны из продукции и направлений. Система сама ищет по ним закупки в ЕИС (44-ФЗ и 223-ФЗ) и на коммерческих площадках (B2B-Center, Фабрикант, Росэлторг, ЭТП ГПБ, Портал поставщиков Москвы) каждый час и кладёт подходящие в ленту. Лишнее уберите крестиком, недостающее добавьте.</p>
+      <div style="display:flex;gap:8px"><input id="asIn" placeholder="например: колодка тормозная" style="${AS_INPUT}"><button class="btn sm" data-as-add>Добавить</button></div>
+      <div class="tags">${(p.queries || []).map((q) => `<span class="tag"><b>${esc(q)}</b>${custom.has(q.toLowerCase()) ? ' <small class="muted">своя</small>' : ''}<span class="x" data-as-del="${esc(q)}">✕</span></span>`).join('') || '<span class="tiny muted">Заполните продукцию или отметьте направления — фразы появятся здесь</span>'}</div>
+      ${(p.excluded || []).length ? `<div class="tiny muted" style="margin-top:6px">Убраны: ${p.excluded.map((x) => `<a href="#" data-as-back="${esc(x)}">${esc(x)} ↺</a>`).join(', ')}</div>` : ''}`;
+    const save = async (patch) => { await api('/autosearch', { method: 'PUT', body: JSON.stringify(patch) }); refresh(); };
+    const add = () => {
+      const v = (box.querySelector('#asIn').value || '').trim(); if (v.length < 3) return;
+      save({ queries: [...(p.custom_queries || []), v], excluded: (p.excluded || []).filter((x) => x.toLowerCase() !== v.toLowerCase()) });
+    };
+    box.querySelector('[data-as-add]').addEventListener('click', (e) => { e.preventDefault(); add(); });
+    box.querySelector('#asIn').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); add(); } });
+    box.querySelectorAll('[data-as-del]').forEach((el) => el.addEventListener('click', () => {
+      const q = el.dataset.asDel;
+      if (custom.has(q.toLowerCase())) save({ queries: (p.custom_queries || []).filter((x) => x.toLowerCase() !== q.toLowerCase()) });
+      else save({ excluded: [...(p.excluded || []), q] });
+    }));
+    box.querySelectorAll('[data-as-back]').forEach((el) => el.addEventListener('click', (e) => {
+      e.preventDefault(); save({ excluded: (p.excluded || []).filter((x) => x !== el.dataset.asBack) });
+    }));
+  };
+  document.querySelector('[data-f="products"]')?.addEventListener('change', refresh);
+  document.querySelectorAll('[data-cat]').forEach((el) => el.addEventListener('click', () => setTimeout(refresh, 50)));
+  refresh();
+}
+
+function autoCardHtml(st) {
+  const err = (st.per_query || []).find((q) => q.status === 'error');
+  return `<div class="card" style="margin-bottom:16px">
+    <div class="card-head">🔎 Автопоиск по профилю
+      <span class="pill" style="margin-left:8px;background:${st.enabled && st.global_enabled ? '#e7f7ee' : '#fdeaea'};color:${st.enabled && st.global_enabled ? 'var(--ok)' : 'var(--bad)'}">${st.enabled && st.global_enabled ? 'включён' : 'выключен'}</span>
+      <span style="margin-left:auto;display:flex;gap:8px">
+        <label class="tiny" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-as-toggle ${st.enabled ? 'checked' : ''} style="width:auto"> искать автоматически</label>
+        <button class="btn sm" data-as-diag>🩺 Проверить поиск</button>
+        <button class="btn sm primary" data-as-run>Найти сейчас</button>
+      </span></div>
+    <div class="card-body">
+      <p class="tiny muted" style="margin:0 0 10px">Система ищет закупки по фразам из профиля завода каждые ${st.interval_minutes || 60} мин и сразу делает отсев. Последний запуск: <b>${asWhen(st.last_run_at)}</b>${st.last_run_at ? `, новых: <b>${st.last_added}</b>` : ''}. Фразы меняются в <a href="#/profile">профиле завода</a> (шаг «Номенклатура»).</p>
+      ${(st.sources || []).length ? `<div class="tiny muted" style="margin:-4px 0 10px">Ищем на площадках: <b>${st.sources.map(esc).join(', ')}</b></div>` : ''}
+      ${err ? `<div class="tiny" style="background:#fff4e0;color:#8a5200;padding:8px 10px;border-radius:8px;margin-bottom:10px">${err.partial ? 'Часть площадок не ответила (остальные работают)' : 'Ни один источник не ответил'}: ${esc(err.message || '')}</div>` : ''}
+      ${(st.per_query || []).length ? `<table class="tbl" style="width:100%;font-size:12.5px"><thead><tr><th style="text-align:left">Фраза</th><th style="text-align:right">Найдено</th><th style="text-align:right">Проверено</th></tr></thead><tbody>
+        ${st.per_query.map((q) => `<tr><td>${esc(q.query)}</td><td style="text-align:right">${q.status === 'error' ? '<span style="color:var(--bad)">ошибка</span>' : q.found}</td><td style="text-align:right" class="muted">${asWhen(q.last_run_at)}</td></tr>`).join('')}
+      </tbody></table>` : '<div class="tiny muted">Фраз пока нет — заполните продукцию и направления в <a href="#/profile">профиле</a>.</div>'}
+    </div></div>`;
+}
+
+async function mountAutoCard(box) {
+  let st;
+  try { st = await api('/autosearch'); } catch (e) { box.innerHTML = ''; return; }
+  box.innerHTML = autoCardHtml(st);
+  box.querySelector('[data-as-toggle]')?.addEventListener('change', async (e) => {
+    await api('/autosearch', { method: 'PUT', body: JSON.stringify({ enabled: e.target.checked }) });
+    mountAutoCard(box);
+  });
+  box.querySelector('[data-as-diag]')?.addEventListener('click', async (e) => {
+    const b = e.target; b.disabled = true; b.textContent = 'Проверяю… до минуты';
+    let out = box.querySelector('[data-as-diag-out]');
+    if (!out) { out = document.createElement('div'); out.dataset.asDiagOut = '1'; box.querySelector('.card').appendChild(out); }
+    try {
+      const d = await api('/autosearch/diagnose', { method: 'POST' });
+      out.innerHTML = `<div class="card-body" style="border-top:1px solid var(--line,#e5e7eb)">
+        <b style="font-size:13px">Проверка поиска по фразе «${esc(d.query)}»</b>
+        ${(d.problems || []).map((p) => `<div class="tiny" style="background:#fff4e0;color:#8a5200;padding:8px 10px;border-radius:8px;margin-top:8px">${esc(p)}</div>`).join('')}
+        <div class="table-wrap" style="margin-top:8px"><table class="t" style="font-size:13px"><thead><tr><th>Источник</th><th>Ответ</th><th>Найдено</th><th>Подходит</th></tr></thead><tbody>
+        ${(d.results || []).map((r) => `<tr><td><b>${esc(r.source)}</b>${(r.sample || []).length ? `<div class="tiny muted">${r.sample.map(esc).join('<br>')}</div>` : ''}</td>
+          <td class="tiny" style="color:${r.ok ? 'var(--ok)' : 'var(--bad)'}">${r.ok ? 'работает' : esc(r.error)}</td><td>${r.found}</td><td><b>${r.relevant}</b></td></tr>`).join('')}
+        </tbody></table></div></div>`;
+    } catch (err) { toast(err.message, 'err'); }
+    b.disabled = false; b.textContent = '🩺 Проверить поиск';
+  });
+  box.querySelector('[data-as-run]')?.addEventListener('click', async (e) => {
+    const b = e.target; b.disabled = true; b.textContent = 'Ищу…';
+    try {
+      const r = await api('/autosearch/run', { method: 'POST' });
+      if ((r.errors || []).length) toast('Часть запросов не прошла: ' + r.errors[0], 'err', 9000);
+      else toast(`Готово: проверено фраз ${r.queries || 0}, новых закупок ${r.added || 0}`, 'ok');
+      await loadTenders();
+    } catch (err) { toast(err.message, 'err'); }
+    mountAutoCard(box);
+  });
+}
+
+async function renderSources() {
+  await renderSourcesBase();
+  const content = document.getElementById('content');
+  if (!content || document.getElementById('autoCard')) return;
+  const head = content.querySelector('.page-head');
+  const box = document.createElement('div'); box.id = 'autoCard';
+  if (head) head.after(box); else content.prepend(box);
+  mountAutoCard(box);
+}
+
+async function renderAdmin() {
+  await renderAdminBase();
+  const content = document.getElementById('content');
+  if (!content || document.getElementById('adminAuto')) return;
+  let d;
+  try { d = await api('/admin/autosearch'); } catch (e) { return; }
+  const box = document.createElement('div'); box.id = 'adminAuto'; box.style.marginTop = '16px';
+  content.appendChild(box);
+  const draw = (d) => {
+    const s = d.settings || {};
+    box.innerHTML = `<div class="card"><div class="card-head">🔎 Автопоиск для клиентов (общий сборщик: ЕИС и площадки)</div><div class="card-body">
+      <div class="grid kpis" style="margin-bottom:12px">
+        <div class="kpi"><div class="lbl">Клиентов в автопоиске</div><div class="val">${d.participants}</div><div class="sub">уникальных фраз ${d.unique_queries}</div></div>
+        <div class="kpi"><div class="lbl">Закупок в общем пуле</div><div class="val">${d.pool}</div><div class="sub">за последние 30 дней</div></div>
+        <div class="kpi ${d.queries_errors ? 'warn' : ''}"><div class="lbl">Ошибок по запросам</div><div class="val">${d.queries_errors}</div><div class="sub">последний сбор: ${asWhen(d.last_run_at)}</div></div>
+      </div>
+      <p class="tiny muted" style="margin:0 0 10px">Один запрос на каждую уникальную фразу и площадку, результат раскладывается по всем подходящим клиентам. Площадки сначала пробуются напрямую, при блокировке — через прокси. Для ЕИС с зарубежного сервера российский прокси обязателен.</p>
+      <div class="form-grid">
+        <div class="field full"><label>Российский прокси для ЕИС</label><input id="asProxy" value="${esc(s.proxy || '')}" placeholder="http://user:pass@1.2.3.4:8080 или socks5://…"><div class="hint">Можно задать и переменной окружения EIS_PROXY</div></div>
+        <div class="field"><label>Интервал сбора, мин</label><input id="asInt" type="number" min="10" value="${s.interval_minutes || 60}"></div>
+        <div class="field"><label>Пауза между запросами, сек</label><input id="asPause" type="number" min="0" step="0.5" value="${s.pause_seconds ?? 2.5}"></div>
+        <div class="field"><label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="asOn" ${s.enabled ? 'checked' : ''} style="width:auto"> Автопоиск включён</label>
+          <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="as44" ${s.fz44 ? 'checked' : ''} style="width:auto"> 44-ФЗ</label>
+          <label style="display:flex;gap:8px;align-items:center"><input type="checkbox" id="as223" ${s.fz223 ? 'checked' : ''} style="width:auto"> 223-ФЗ</label></div>
+      </div>
+      <div style="margin-top:12px"><b style="font-size:13px">Площадки</b>
+        <div class="table-wrap"><table class="t" style="font-size:13px"><thead><tr><th></th><th>Площадка</th><th>Запросов</th><th>Найдено</th><th>В пуле</th><th>Последний успех</th><th>Ошибка</th></tr></thead><tbody>
+        ${(d.platforms || []).map((p) => `<tr>
+          <td>${['44-ФЗ', '223-ФЗ'].includes(p.id) ? (p.enabled ? '✓' : '—') : `<input type="checkbox" data-as-plat="${esc(p.id)}" ${p.enabled ? 'checked' : ''} style="width:auto">`}</td>
+          <td><b>${esc(p.name)}</b><div class="tiny muted">${esc(p.note || '')}</div></td>
+          <td>${p.requests}</td><td>${p.found}</td><td>${p.in_pool}</td>
+          <td class="tiny">${p.last_ok_at ? asWhen(p.last_ok_at) : '—'}</td>
+          <td class="tiny" style="color:var(--bad);max-width:260px">${esc((p.last_error || '').slice(0, 140))}</td></tr>`).join('')}
+        </tbody></table></div>
+      ${(d.recent_errors || []).length ? `<div class="tiny" style="background:#fff4e0;color:#8a5200;padding:8px 10px;border-radius:8px;margin:10px 0">Последняя ошибка: «${esc(d.recent_errors[0].query)}» — ${esc(d.recent_errors[0].message)}</div>` : ''}
+      <div style="display:flex;gap:8px;margin-top:10px"><button class="btn primary" data-as-save>Сохранить</button><button class="btn" data-as-runall>Собрать для всех сейчас</button></div>
+    </div></div>`;
+    box.querySelector('[data-as-save]').addEventListener('click', async () => {
+      try {
+        const nd = await api('/admin/autosearch', { method: 'PUT', body: JSON.stringify({
+          proxy: box.querySelector('#asProxy').value.trim(), interval_minutes: Number(box.querySelector('#asInt').value) || 60,
+          pause_seconds: Number(box.querySelector('#asPause').value) || 0, enabled: box.querySelector('#asOn').checked,
+          fz44: box.querySelector('#as44').checked, fz223: box.querySelector('#as223').checked,
+          platforms: Object.fromEntries([...box.querySelectorAll('[data-as-plat]')].filter((el) => !['44-ФЗ', '223-ФЗ'].includes(el.dataset.asPlat)).map((el) => [el.dataset.asPlat, el.checked])) }) });
+        toast('Настройки автопоиска сохранены', 'ok'); draw(nd);
+      } catch (e) { toast(e.message, 'err'); }
+    });
+    box.querySelector('[data-as-runall]').addEventListener('click', async (e) => {
+      e.target.disabled = true; e.target.textContent = 'Собираю…';
+      try {
+        const r = await api('/admin/autosearch/run', { method: 'POST' });
+        const bs = Object.entries(r.by_source || {}).map(([k, v]) => `${k}: ${v.error && !v.found ? 'ошибка' : '+' + v.new}`).join(' · ');
+        toast(r.skipped ? r.skipped : `Запросов: ${r.queries}, новых в пуле: ${r.new}${bs ? ' (' + bs + ')' : ''}`, r.new || !(r.errors || []).length ? 'ok' : 'err', 10000);
+      } catch (err) { toast(err.message, 'err'); }
+      draw(await api('/admin/autosearch'));
+    });
+  };
+  draw(d);
+}
+
+
+/* ================= РАЗВЕДКА: КОНКУРЕНТЫ И ЦЕНА ================= */
+const INTEL_VERDICT = {
+  'хорошие шансы': ['go', 'Хорошие шансы'], 'можно бороться': ['consider', 'Можно бороться'],
+  'слабые шансы': ['no_go', 'Слабые шансы'], 'нет данных': ['plain', 'Пока мало данных'],
+};
+const pctTxt = (v) => (v === null || v === undefined ? '—' : String(v).replace('.', ',') + '%');
+
+function intelHtml(d, t) {
+  const [vcls, vtxt] = INTEL_VERDICT[d.verdict] || ['plain', d.verdict];
+  const p = d.prices || {};
+  const sig = (d.signals || []).map((x) => `<div class="tiny" style="padding:8px 10px;border-radius:9px;margin-bottom:6px;background:${x.kind === 'bad' ? '#fdeaea' : x.kind === 'good' ? '#e7f7ee' : '#f2f5fa'}">${x.kind === 'bad' ? '⚠' : x.kind === 'good' ? '✓' : 'ℹ'} ${esc(x.text)}</div>`).join('');
+  const sup = (list) => (list || []).length ? `<table class="tbl" style="width:100%;font-size:12.5px"><tr><th align="left">Поставщик</th><th>Побед</th><th>Доля</th><th>Снижение</th></tr>
+      ${list.map((x) => `<tr><td>${esc(x.name)}${x.inn ? `<div class="tiny muted">ИНН ${esc(x.inn)}</div>` : ''}</td><td align="center">${x.wins}</td><td align="center">${x.share}%</td><td align="center">${pctTxt(x.discount_median)}</td></tr>`).join('')}</table>`
+    : '<div class="tiny muted">Нет данных о победителях</div>';
+  const st = (s, title) => `<div class="kpi" style="flex:1;min-width:160px"><div class="lbl">${title}</div><div class="val" style="font-size:20px">${s.count}</div>
+      <div class="sub">снижение: ${pctTxt(s.discount_median)} (обычно ${pctTxt(s.discount_p25)}–${pctTxt(s.discount_p75)})<br>участников: ${s.participants_avg ?? '—'}${s.single_share !== null && s.single_share !== undefined ? ` · один участник: ${s.single_share}%` : ''}</div></div>`;
+  const opts = (p.options || []).map((o) => `<div class="card" style="box-shadow:none;flex:1;min-width:190px;border-color:${o.key === p.recommended ? 'var(--brand-2)' : 'var(--line)'};background:${o.key === p.recommended ? 'var(--brand-soft)' : '#fff'}"><div class="card-body" style="padding:12px 14px">
+      <b>${esc(o.name)}${o.key === p.recommended ? ' · рекомендуем' : ''}</b>
+      <div style="font-size:20px;font-weight:700;margin:6px 0 2px">${moneyFull(o.price)}</div>
+      <div class="tiny muted">снижение ${pctTxt(o.discount_pct)} · маржа ${pctTxt(o.margin_pct)} (${moneyFull(o.margin)})</div>
+      <div class="tiny" style="margin-top:4px">${o.win_chance === null || o.win_chance === undefined ? 'шанс победы: нет истории' : `шанс победы ≈ <b>${o.win_chance}%</b>`}</div>
+      ${(o.flags || []).map((f) => `<div class="tiny" style="color:var(--bad);margin-top:3px">⚠ ${esc(f)}</div>`).join('')}
+    </div></div>`).join('');
+  const recent = (d.recent || []).length ? `<table class="tbl" style="width:100%;font-size:12px"><tr><th align="left">Предмет / заказчик</th><th align="left">Победитель</th><th>НМЦК</th><th>Цена</th><th>Снижение</th><th>Уч.</th></tr>
+      ${d.recent.map((r) => `<tr><td>${esc(r.title || '—')}<div class="tiny muted">${esc(r.customer || '')} ${r.signed ? '· ' + esc(r.signed) : ''}${r.own ? ' · ваш итог' : ''}</div></td><td>${esc(r.supplier || '—')}</td><td align="right">${r.nmck ? money(r.nmck) : '—'}</td><td align="right">${r.price ? money(r.price) : '—'}</td><td align="center">${pctTxt(r.discount_pct)}</td><td align="center">${r.participants || '—'}</td></tr>`).join('')}</table>` : '';
+  return `
+    <div class="no-print" style="display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;align-items:center">
+      <span class="chip ${vcls}" style="font-size:13px;padding:6px 12px">${esc(vtxt)}</span>
+      ${d.competition ? `<span class="tiny muted">конкуренция: <b>${esc(d.competition)}</b></span>` : ''}
+      <div style="flex:1"></div>
+      <button class="btn sm" data-intel-refresh>⟳ Обновить из ЕИС</button>
+      <label class="btn sm" style="cursor:pointer">⇪ Загрузить выгрузку контрактов<input type="file" accept=".csv,.txt" data-intel-upload style="display:none"></label>
+    </div>
+    ${!d.proxy_set ? '<div class="tiny muted" style="margin-bottom:8px">Для обновления из ЕИС администратор должен указать российский прокси (Админка → Автопоиск).</div>' : ''}
+    ${sig}
+    <b style="display:block;margin:14px 0 8px">Сколько поставить</b>
+    <div style="display:flex;gap:10px;flex-wrap:wrap">${opts}</div>
+    <div class="tiny muted" style="margin-top:6px">${p.based_on_history ? 'Шанс победы — доля прошлых похожих закупок, где победитель снизил цену не больше, чем вы.' : 'Истории пока нет: варианты посчитаны только от вашей экономики.'}
+      Предел без потери минимальной маржи: снижение до ${pctTxt(p.max_safe_discount)} (цена ${moneyFull(p.floor_price)}).${p.breakeven_discount !== null && p.breakeven_discount !== undefined ? ` В ноль: ${pctTxt(p.breakeven_discount)}.` : ''}</div>
+    <b style="display:block;margin:18px 0 8px">Статистика</b>
+    <div style="display:flex;gap:10px;flex-wrap:wrap">${st(d.similar, 'Похожие закупки')}${st(d.customer, 'Этот заказчик')}</div>
+    <div class="split" style="grid-template-columns:1fr 1fr;gap:16px;margin-top:16px">
+      <div><b style="display:block;margin-bottom:6px">Кто выигрывает у этого заказчика</b>${sup(d.top_suppliers_customer)}</div>
+      <div><b style="display:block;margin-bottom:6px">Кто выигрывает похожие закупки</b>${sup(d.top_suppliers_similar)}</div>
+    </div>
+    ${recent ? `<b style="display:block;margin:18px 0 8px">Последние контракты</b>${recent}` : ''}
+    <div class="divider"></div>
+    <b style="display:block;margin-bottom:6px">Итог этой закупки</b>
+    <div class="tiny muted" style="margin-bottom:8px">Отмечайте результат — так статистика по вашим заказчикам будет точнее. Видно только вашей компании.</div>
+    <div class="no-print" style="display:flex;gap:8px;flex-wrap:wrap">
+      <select id="resOur" style="padding:8px 10px;border:1px solid var(--line);border-radius:9px"><option value="lost">Проиграли</option><option value="won">Выиграли</option><option value="skip">Не участвовали</option></select>
+      <input id="resWinner" placeholder="Победитель (если не мы)" style="flex:2;min-width:170px;padding:8px 10px;border:1px solid var(--line);border-radius:9px">
+      <input id="resPrice" placeholder="Цена победителя, ₽" style="flex:1;min-width:130px;padding:8px 10px;border:1px solid var(--line);border-radius:9px">
+      <input id="resPart" type="number" min="1" placeholder="Участников" style="width:110px;padding:8px 10px;border:1px solid var(--line);border-radius:9px">
+      <button class="btn primary sm" data-intel-result>Сохранить итог</button>
+    </div>`;
+}
+
+async function renderIntel(id, body) {
+  body.innerHTML = '<div class="skel" style="height:240px"></div>';
+  let d;
+  try { d = await api(`/tenders/${id}/intel`); }
+  catch (e) { body.innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  const draw = (data) => {
+    body.innerHTML = intelHtml(data, state.tender);
+    body.querySelector('[data-intel-refresh]')?.addEventListener('click', async (e) => {
+      e.target.disabled = true; e.target.textContent = 'Ищу контракты…';
+      try {
+        const r = await api(`/tenders/${id}/intel/refresh`, { method: 'POST' });
+        toast((r.errors || []).length ? r.errors[0] : `Запросов в ЕИС: ${r.queries}, новых контрактов: ${r.added}`, (r.errors || []).length ? 'err' : 'ok', 8000);
+        draw({ ...r.intel, proxy_set: data.proxy_set });
+      } catch (err) { toast(err.message, 'err'); e.target.disabled = false; e.target.textContent = '⟳ Обновить из ЕИС'; }
+    });
+    body.querySelector('[data-intel-upload]')?.addEventListener('change', async (e) => {
+      const f = e.target.files[0]; if (!f) return;
+      const fd = new FormData(); fd.append('file', f);
+      try {
+        const r = await api('/history/upload', { method: 'POST', body: fd });
+        toast(`Загружено строк: ${r.rows}, новых: ${r.added}`, 'ok');
+        renderIntel(id, body);
+      } catch (err) { toast(err.message, 'err'); }
+    });
+    body.querySelector('[data-intel-result]')?.addEventListener('click', async () => {
+      const payload = { our_result: $('#resOur').value, winner: $('#resWinner').value, price: $('#resPrice').value, participants: $('#resPart').value };
+      try {
+        const r = await api(`/tenders/${id}/result`, { method: 'POST', body: JSON.stringify(payload) });
+        toast('Итог сохранён', 'ok');
+        draw({ ...r.intel, proxy_set: data.proxy_set });
+      } catch (err) { toast(err.message, 'err'); }
+    });
+  };
+  draw(d);
+}
+
+
+/* ================= ПОИСКОВАЯ СТРОКА (в стиле onda) ================= */
+const SG = { sel: -1, keys: [], t: 0 };
+const sgNorm = (s) => String(s || '').toLowerCase().replace(/ё/g, 'е');
+function sgMark(text, q) {
+  const s = String(text || '');
+  if (!q) return esc(s);
+  const i = sgNorm(s).indexOf(sgNorm(q));
+  if (i < 0) return esc(s);
+  return esc(s.slice(0, i)) + '<mark>' + esc(s.slice(i, i + q.length)) + '</mark>' + esc(s.slice(i + q.length));
+}
+function sgApply(q) {
+  state.filters.q = q;
+  state.filters.offset = 0;
+  $('#sbClear') && ($('#sbClear').hidden = !q);
+  if (!location.hash.startsWith('#/tenders') || location.hash.startsWith('#/tender/')) location.hash = '#/tenders';
+  else refreshTenders();
+}
+function hideSug() { const s = $('#sug'); if (s) s.hidden = true; SG.sel = -1; }
+function sgMove(d) {
+  const items = $$('#sug .sg-i');
+  if (!items.length) return;
+  SG.sel = (SG.sel + d + items.length) % items.length;
+  items.forEach((el, i) => el.classList.toggle('on', i === SG.sel));
+  items[SG.sel].scrollIntoView({ block: 'nearest' });
+}
+function sgPick(k) {
+  const q = $('#globalSearch').value.trim();
+  hideSug();
+  if (!k || k === 'all') { sgApply(q); $('#globalSearch').blur(); return; }
+  if (k.startsWith('t:')) { location.hash = '#/tender/' + k.slice(2); $('#globalSearch').blur(); return; }
+  if (k.startsWith('c:')) { const v = k.slice(2); $('#globalSearch').value = v; sgApply(v); $('#globalSearch').blur(); }
+}
+async function sgShow(v) {
+  const box = $('#sug');
+  if (!box) return;
+  const q = v.trim();
+  let suggestions;
+  try { suggestions = (await api('/tenders?' + new URLSearchParams({q, limit: '50', sort: q ? 'match' : 'deadline'}))).items; } catch (e) { return; }
+  if ($('#globalSearch').value.trim() !== q) return;
+  const nq = sgNorm(q);
+  const keys = [];
+  let h = '';
+  if (!q) {
+    const soon = suggestions.filter((t) => t.days_left >= 0).sort((a, b) => a.days_left - b.days_left).slice(0, 5);
+    if (!soon.length) { hideSug(); return; }
+    h += '<div class="sg-h">Скоро дедлайн</div>' + soon.map((t) => { keys.push('t:' + t.id); return sgRow(t, ''); }).join('');
+  } else {
+    const hits = suggestions;
+    const byCust = {};
+    hits.forEach((t) => { if (sgNorm(t.customer).includes(nq)) byCust[t.customer] = (byCust[t.customer] || 0) + 1; });
+    const custs = Object.entries(byCust).sort((a, b) => b[1] - a[1]).slice(0, 3);
+    if (custs.length) {
+      h += '<div class="sg-h">Заказчики</div>' + custs.map(([name, n]) => { keys.push('c:' + name); return `<div class="sg-i" data-k="c:${esc(name)}"><span class="sg-ic">🏢</span><div><b>${sgMark(name, q)}</b><small>${n} ${n === 1 ? 'закупка' : n < 5 ? 'закупки' : 'закупок'} в ленте</small></div><span class="sg-go">›</span></div>`; }).join('');
+    }
+    const top = hits.sort((a, b) => (b.match?.score || 0) - (a.match?.score || 0)).slice(0, 6);
+    if (top.length) h += '<div class="sg-h">Закупки</div>' + top.map((t) => { keys.push('t:' + t.id); return sgRow(t, q); }).join('');
+    if (!h) h = `<div class="sg-empty">В ленте ничего не нашлось по «${esc(q)}». Добавьте фразу в автопоиск — система поищет её на площадках.</div>`;
+    keys.push('all');
+    h += `<div class="sg-i sg-all" data-k="all"><span class="sg-ic">${'<svg viewBox="0 0 24 24" class="sb-ico"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>'}</span><div><b>Все результаты по «${esc(q)}»</b><small>Открыть результаты поиска</small></div><kbd>Enter</kbd></div>`;
+  }
+  SG.keys = keys; SG.sel = -1;
+  box.innerHTML = h;
+  box.hidden = false;
+  $$('.sg-i', box).forEach((el) => {
+    el.addEventListener('mousedown', (e) => { e.preventDefault(); sgPick(el.dataset.k); });
+  });
+}
+function sgRow(t, q) {
+  const dl = t.days_left;
+  const dlTxt = dl < 0 ? 'истёк' : dl === 0 ? 'сегодня' : dl + ' дн';
+  const dlCls = dl <= 3 ? 'bad' : dl <= 7 ? 'warn' : '';
+  return `<div class="sg-i" data-k="t:${t.id}"><span class="sg-sc">${Math.round(t.match?.score || 0)}</span><div><b>${sgMark(t.title, q)}</b><small>${esc(t.platform_short || '')} · ${sgMark(t.customer, q)}${t.sum ? ' · ' + money(t.sum) : ''}</small></div><span class="sg-d ${dlCls}">${dlTxt}</span></div>`;
+}
+function bindSearch() {
+  const inp = $('#globalSearch'), form = $('#sbForm');
+  if (!inp || inp.dataset.bound) return;
+  inp.dataset.bound = '1';
+  inp.addEventListener('input', () => {
+    const v = inp.value;
+    $('#sbClear').hidden = !v;
+    clearTimeout(SG.t);
+    SG.t = setTimeout(() => { sgShow(v); if (location.hash.startsWith('#/tenders')) { state.filters.q = v.trim(); state.filters.offset = 0; refreshTenders(); } }, 250);
+  });
+  inp.addEventListener('focus', () => sgShow(inp.value));
+  inp.addEventListener('blur', () => setTimeout(hideSug, 120));
+  inp.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); if ($('#sug').hidden) sgShow(inp.value); else sgMove(1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); sgMove(-1); }
+    else if (e.key === 'Escape') { if (!$('#sug').hidden) hideSug(); else inp.blur(); }
+  });
+  form.addEventListener('submit', (e) => { e.preventDefault(); sgPick(SG.sel >= 0 ? SG.keys[SG.sel] : 'all'); });
+  $('#sbClear').addEventListener('mousedown', (e) => { e.preventDefault(); inp.value = ''; sgApply(''); sgShow(''); inp.focus(); });
+  if (!window.__sbHotkey) {
+    window.__sbHotkey = true;
+    document.addEventListener('keydown', (e) => {
+      const tag = (document.activeElement?.tagName || '').toLowerCase();
+      if ((e.key === '/' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) && !['input', 'textarea', 'select'].includes(tag)) {
+        e.preventDefault(); $('#globalSearch')?.focus(); $('#globalSearch')?.select();
+      }
+    });
+  }
+}

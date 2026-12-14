@@ -190,6 +190,8 @@ PROVIDER_PRESETS = {
                    "models": ["anthropic/claude-sonnet-4.5", "openai/gpt-4o-mini", "google/gemini-2.5-flash", "qwen/qwen3-235b-a22b"]},
     "anthropic": {"base_url": "https://api.anthropic.com", "model": "claude-sonnet-4-5", "kind": "anthropic",
                   "models": ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-opus-4-1"]},
+    "gemini": {"base_url": "https://generativelanguage.googleapis.com/v1beta/openai", "model": "gemini-2.5-flash",
+               "kind": "openai", "models": ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.5-flash-lite"]},
     "gigachat": {"base_url": "https://gigachat.devices.sberbank.ru/api/v1", "model": "GigaChat-Pro", "kind": "openai",
                  "models": ["GigaChat-Pro", "GigaChat-Max"]},
     "custom": {"base_url": "", "model": "", "kind": "openai", "models": []},
@@ -259,12 +261,15 @@ def migrate(conn):
         conn.execute("ALTER TABLE settings_new RENAME TO settings")
 
     # tenders и ingest_log: привязка к владельцу
-    if "user_id" not in _columns(conn, "tenders") and owner_id:
+    # колонка нужна и на чистой установке (владельца ещё нет) — иначе журнал сбора падает
+    if "user_id" not in _columns(conn, "tenders"):
         conn.execute("ALTER TABLE tenders ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
-        conn.execute("UPDATE tenders SET user_id=?", (owner_id,))
-    if "user_id" not in _columns(conn, "ingest_log") and owner_id:
+        if owner_id:
+            conn.execute("UPDATE tenders SET user_id=?", (owner_id,))
+    if "user_id" not in _columns(conn, "ingest_log"):
         conn.execute("ALTER TABLE ingest_log ADD COLUMN user_id INTEGER NOT NULL DEFAULT 0")
-        conn.execute("UPDATE ingest_log SET user_id=?", (owner_id,))
+        if owner_id:
+            conn.execute("UPDATE ingest_log SET user_id=?", (owner_id,))
 
 
     # однократный переход со стартового пароля прошлых сборок (только миграция, в интерфейсе не встречается)
@@ -392,7 +397,7 @@ def users_overview(conn):
 
 
 def registration_settings(conn):
-    cfg = {"open": True, "require_approval": True, "default_role": "manager"}
+    cfg = {"open": True, "require_approval": False, "default_role": "manager"}
     row = conn.execute("SELECT value FROM settings WHERE user_id=0 AND key='registration'").fetchone()
     if row:
         try:
@@ -443,7 +448,7 @@ def init_db(reset=False):
                      (owner, json.dumps(DEFAULT_AI_SETTINGS, ensure_ascii=False)))
     if not conn.execute("SELECT 1 FROM settings WHERE user_id=0 AND key='registration'").fetchone():
         conn.execute("INSERT INTO settings (user_id, key, value) VALUES (0, 'registration', ?)",
-                     (json.dumps({"open": True, "require_approval": True, "default_role": "manager"},
+                     (json.dumps({"open": True, "require_approval": False, "default_role": "manager"},
                                  ensure_ascii=False),))
     conn.commit()
     # сиды тендеров
@@ -500,23 +505,54 @@ def get_company_row(conn, uid):
     return conn.execute("SELECT data FROM company WHERE user_id=?", (uid,)).fetchone()
 
 
+AI_CONNECTION_KEYS = ("provider", "base_url", "model", "api_key", "temperature")
+
+
+def is_service_admin(conn, uid):
+    """Администратор сервиса (первый владелец) — только он подключает ИИ для всех клиентов."""
+    return int(_uid(conn, uid)) == int(owner_id(conn))
+
+
 def get_ai_settings(conn, mask=True, uid=None):
+    uid = _uid(conn, uid)
     cfg = get_setting(conn, "ai", uid, default=None) or dict(DEFAULT_AI_SETTINGS)
     merged = dict(DEFAULT_AI_SETTINGS)
     merged.update(cfg or {})
+    shared = not is_service_admin(conn, uid)
+    if shared:
+        # подключение к ИИ общее для всего сервиса: берём его у администратора,
+        # клиентам остаются только личные параметры (порог, автоанализ)
+        adm = get_setting(conn, "ai", owner_id(conn), default=None) or {}
+        for k in AI_CONNECTION_KEYS:
+            merged[k] = adm.get(k, DEFAULT_AI_SETTINGS.get(k))
+    preset = PROVIDER_PRESETS.get(merged.get("provider") or "", {})
+    if preset.get("base_url") and (not merged.get("base_url") or (
+            merged.get("provider") != "openai" and merged.get("base_url") == DEFAULT_AI_SETTINGS["base_url"])):
+        merged["base_url"] = preset["base_url"]  # провайдер сменили, а адрес остался от OpenAI
+    merged["shared"] = shared
     if mask:
         key = merged.get("api_key") or ""
         merged["api_key_set"] = bool(key)
-        merged["api_key_hint"] = (key[:4] + "…" + key[-4:]) if len(key) >= 10 else ("задан" if key else "")
+        merged["api_key_hint"] = "" if shared else ((key[:4] + "…" + key[-4:]) if len(key) >= 10 else ("задан" if key else ""))
         merged["api_key"] = ""
+        if shared:
+            merged["base_url"] = ""
     return merged
 
 
 def set_ai_settings(conn, patch, uid=None):
+    uid = _uid(conn, uid)
     cfg = get_setting(conn, "ai", uid, default=None) or dict(DEFAULT_AI_SETTINGS)
+    admin = is_service_admin(conn, uid)
     for k, v in (patch or {}).items():
+        if k in ("shared", "api_key_set", "api_key_hint"):
+            continue
+        if k in AI_CONNECTION_KEYS and not admin:
+            continue  # клиенты не меняют подключение к ИИ
         if k == "api_key" and (v is None or str(v).strip() == ""):
             continue  # пустое поле = не менять ключ
+        if k == "api_key":
+            v = str(v).strip()
         cfg[k] = v
     set_setting(conn, "ai", cfg, uid)
     return cfg

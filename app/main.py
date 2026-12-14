@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """TenderPilot — закрытая CRM-платформа автопастера тендеров с ИИ-анализом."""
+import asyncio
 import io
+import html
 import json
 import os
 import re
@@ -10,11 +12,11 @@ from typing import Optional
 
 import httpx
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, Response, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import ai, billing, db, dopusk as dopusk_mod, ingest, leads as leads_mod, notify, scheduler, scoring, sources as src_mod
+from . import ai, autosearch, billing, cleanup, intel, db, dopusk as dopusk_mod, ingest, leads as leads_mod, notify, scheduler, scoring, sources as src_mod
 from .catalog import CATEGORIES, CATEGORY_BY_ID, PLATFORM_BY_ID, PLATFORMS, REGIONS, STAGES
 
 WEB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "web")
@@ -25,6 +27,13 @@ app = FastAPI(title="TenderPilot", docs_url="/api/docs", openapi_url="/api/opena
 @app.on_event("startup")
 def _startup():
     db.init_db()
+    _c = db.connect()
+    try:
+        autosearch.ensure_tables(_c)
+        cleanup.ensure_tables(_c)
+        intel.ensure_tables(_c)
+    finally:
+        _c.close()
     ingest.ensure_dirs()
     scheduler.start()
 
@@ -106,8 +115,8 @@ def register(data: RegisterIn):
                               role=cfg.get("default_role") or "manager", status=status,
                               company_name=data.company_name or "")
         # каждому пользователю — свой профиль завода и настройки
+        # новый клиент начинает с пустого профиля: мастер настройки откроется при первом входе
         seed_company = json.loads(json.dumps(db.DEFAULT_COMPANY, ensure_ascii=False))
-        seed_company.update(json.loads(json.dumps(db.INITIAL_COMPANY, ensure_ascii=False)))
         if data.company_name:
             seed_company["name"] = data.company_name
         conn.execute("INSERT OR REPLACE INTO company (user_id, data) VALUES (?,?)",
@@ -182,7 +191,7 @@ def get_company(user=Depends(current_user)):
 
 
 @app.put("/api/company")
-def put_company(payload: dict, user=Depends(editor_user)):
+async def put_company(payload: dict, user=Depends(editor_user)):
     conn = db.connect()
     try:
         cur = db.get_company(conn, user["id"])
@@ -193,9 +202,97 @@ def put_company(payload: dict, user=Depends(editor_user)):
             else:
                 cur[k] = v
         db.set_company(conn, cur, user["id"])
-        return {"ok": True, "company": cur}
+        queries = autosearch.effective_queries(cur, autosearch.user_cfg(conn, user["id"]))
     finally:
         conn.close()
+    # сразу ищем закупки под новый профиль, не дожидаясь планировщика
+    started = False
+    if cur.get("onboarding_done") and queries:
+        asyncio.create_task(_autosearch_bg(user["id"]))
+        started = True
+    return {"ok": True, "company": cur, "autosearch_started": started, "queries": queries}
+
+
+async def _autosearch_bg(uid):
+    try:
+        await autosearch.run_for_user(uid, force=False)
+    except Exception as e:
+        conn = db.connect()
+        try:
+            ingest.log(conn, "autosearch", "error", str(e), uid=uid)
+        finally:
+            conn.close()
+
+
+# ---------------------------------------------------------------- автопоиск по профилю
+@app.get("/api/autosearch")
+def autosearch_status(user=Depends(current_user)):
+    conn = db.connect()
+    try:
+        return autosearch.status(conn, user["id"])
+    finally:
+        conn.close()
+
+
+@app.post("/api/autosearch/preview")
+def autosearch_preview(payload: dict, user=Depends(current_user)):
+    """Какие фразы будут искаться для черновика профиля (до сохранения)."""
+    conn = db.connect()
+    try:
+        company = db.get_company(conn, user["id"])
+        company.update({k: v for k, v in (payload or {}).items() if k in ("products", "categories", "okpd")})
+        cfg = autosearch.user_cfg(conn, user["id"])
+        return {"suggested": autosearch.suggest_queries(company),
+                "queries": autosearch.effective_queries(company, cfg),
+                "custom_queries": cfg.get("queries") or [], "excluded": cfg.get("excluded") or []}
+    finally:
+        conn.close()
+
+
+@app.put("/api/autosearch")
+def autosearch_put(payload: dict, user=Depends(editor_user)):
+    conn = db.connect()
+    try:
+        patch = {k: payload[k] for k in ("enabled", "queries", "excluded") if k in (payload or {})}
+        autosearch.set_user_cfg(conn, user["id"], patch)
+        return autosearch.status(conn, user["id"])
+    finally:
+        conn.close()
+
+
+@app.post("/api/autosearch/run")
+async def autosearch_run(user=Depends(editor_user)):
+    res = await autosearch.run_for_user(user["id"], force=True)
+    conn = db.connect()
+    try:
+        res["status"] = autosearch.status(conn, user["id"])
+    finally:
+        conn.close()
+    return res
+
+
+@app.get("/api/admin/autosearch")
+def admin_autosearch(user=Depends(admin_user)):
+    conn = db.connect()
+    try:
+        return autosearch.admin_status(conn)
+    finally:
+        conn.close()
+
+
+@app.put("/api/admin/autosearch")
+def admin_autosearch_put(payload: dict, user=Depends(admin_user)):
+    conn = db.connect()
+    try:
+        autosearch.set_global_cfg(conn, payload or {})
+        return autosearch.admin_status(conn)
+    finally:
+        conn.close()
+
+
+@app.post("/api/admin/autosearch/run")
+async def admin_autosearch_run(user=Depends(admin_user)):
+    return await autosearch.run_cycle(force=True)
 
 
 # ---------------- настройки ИИ ----------------
@@ -263,10 +360,51 @@ def row_to_tender(conn, row, company=None):
     return t
 
 
+@app.get("/api/tenders/cleanup")
+def tenders_cleanup_info(user=Depends(current_user)):
+    conn = db.connect()
+    try:
+        c = cleanup.cfg(conn, user["id"])
+        return {"settings": c, "counts": cleanup.count(conn, user["id"], c.get("grace_hours") or 0)}
+    finally:
+        conn.close()
+
+
+@app.put("/api/tenders/cleanup")
+def tenders_cleanup_put(payload: dict, user=Depends(editor_user)):
+    conn = db.connect()
+    try:
+        c = cleanup.set_cfg(conn, user["id"], payload or {})
+        removed = cleanup.clear(conn, user["id"], "expired") if c.get("enabled") else 0
+        return {"settings": c, "removed": removed, "counts": cleanup.count(conn, user["id"])}
+    finally:
+        conn.close()
+
+
+@app.post("/api/tenders/clear")
+def tenders_clear(payload: dict, user=Depends(editor_user)):
+    mode = (payload or {}).get("mode") or "expired"
+    if mode not in ("expired", "new", "all"):
+        raise HTTPException(status_code=400, detail="Неизвестный режим очистки")
+    conn = db.connect()
+    try:
+        removed = cleanup.clear(conn, user["id"], mode, keep_work=True)
+        return {"ok": True, "removed": removed, "counts": cleanup.count(conn, user["id"])}
+    finally:
+        conn.close()
+
+
+@app.post("/api/autosearch/diagnose")
+async def autosearch_diagnose(user=Depends(current_user)):
+    return await autosearch.diagnose(user["id"])
+
+
 @app.get("/api/tenders")
 def list_tenders(user=Depends(current_user), q: str = "", stage: str = "", platform: str = "",
                 law: str = "", category: str = "", verdict: str = "", sort: str = "match",
-                limit: int = 200, ingested: str = ""):
+                limit: int = 200, ingested: str = "", region: str = "", min_sum: Optional[float] = None,
+                max_sum: Optional[float] = None, deadline_from: str = "", deadline_to: str = "",
+                active: bool = False, offset: int = 0):
     conn = db.connect()
     try:
         company = db.get_company(conn, user["id"])
@@ -275,10 +413,24 @@ def list_tenders(user=Depends(current_user), q: str = "", stage: str = "", platf
     finally:
         conn.close()
 
-    if q:
-        ql = q.lower()
-        items = [t for t in items if ql in (t["title"] or "").lower() or ql in (t["customer"] or "").lower()
-                 or ql in (t["ext_id"] or "").lower() or ql in (t["tz_text"] or "").lower()]
+    if q.strip():
+        terms = q.casefold().split()
+        fields = ("title", "customer", "customer_inn", "ext_id", "tz_text", "description", "okpd")
+        items = [t for t in items if all(term in " ".join(str(t.get(f) or "") for f in fields).casefold()
+                                          for term in terms)]
+    if region.strip():
+        items = [t for t in items if region.strip().casefold() in (t.get("region") or "").casefold()]
+    if min_sum is not None:
+        items = [t for t in items if t.get("sum") is not None and t["sum"] >= min_sum]
+    if max_sum is not None:
+        items = [t for t in items if t.get("sum") is not None and t["sum"] <= max_sum]
+    if deadline_from:
+        items = [t for t in items if t.get("deadline") and t["deadline"][:10] >= deadline_from]
+    if deadline_to:
+        items = [t for t in items if t.get("deadline") and t["deadline"][:10] <= deadline_to]
+    if active:
+        from datetime import date
+        items = [t for t in items if t.get("deadline") and t["deadline"][:10] >= date.today().isoformat()]
     if stage:
         items = [t for t in items if t["stage"] == stage]
     if platform:
@@ -301,12 +453,14 @@ def list_tenders(user=Depends(current_user), q: str = "", stage: str = "", platf
     if sort == "match":
         items.sort(key=lambda t: -t["match"]["score"])
     elif sort == "deadline":
-        items.sort(key=lambda t: t["deadline"] or "")
+        items.sort(key=lambda t: (not bool(t["deadline"]), t["deadline"] or ""))
     elif sort == "sum":
         items.sort(key=lambda t: -(t["sum"] or 0))
     elif sort == "margin":
         items.sort(key=lambda t: -(t["margin"]["margin_pct"] or 0))
-    return {"items": items[:limit], "total": len(items)}
+    offset = max(0, offset)
+    limit = max(1, min(limit, 200))
+    return {"items": items[offset:offset + limit], "total": len(items)}
 
 
 @app.get("/api/tenders/{tid}")
@@ -324,6 +478,78 @@ def get_tender(tid: int, user=Depends(current_user)):
         conn.close()
     t["events"] = events
     return {"tender": t}
+
+
+def _tender_for(conn, tid, uid):
+    row = conn.execute("SELECT * FROM tenders WHERE id=? AND user_id=?", (tid, uid)).fetchone()
+    if not row:
+        raise HTTPException(404, "Закупка не найдена")
+    return dict(row)
+
+
+@app.get("/api/tenders/{tid}/intel")
+def tender_intel(tid: int, user=Depends(current_user)):
+    """Разведка: конкуренты, заказчик, рекомендация цены."""
+    conn = db.connect()
+    try:
+        t = _tender_for(conn, tid, user["id"])
+        res = intel.analyze(conn, user["id"], t)
+        r = conn.execute("SELECT MAX(last_run_at) m FROM intel_refresh").fetchone()
+        res["last_refresh"] = r["m"] if r else ""
+        res["proxy_set"] = bool(autosearch.global_cfg(conn).get("proxy"))
+        return res
+    finally:
+        conn.close()
+
+
+@app.post("/api/tenders/{tid}/intel/refresh")
+async def tender_intel_refresh(tid: int, user=Depends(editor_user)):
+    conn = db.connect()
+    try:
+        t = _tender_for(conn, tid, user["id"])
+        proxy = autosearch.global_cfg(conn).get("proxy") or ""
+        res = await intel.refresh_for_tender(conn, t, proxy=proxy, force=True)
+        res["intel"] = intel.analyze(conn, user["id"], t)
+        return res
+    finally:
+        conn.close()
+
+
+@app.post("/api/tenders/{tid}/result")
+def tender_result(tid: int, payload: dict, user=Depends(editor_user)):
+    """Итог закупки: победитель и цена — пополняет собственную статистику клиента."""
+    conn = db.connect()
+    try:
+        t = _tender_for(conn, tid, user["id"])
+        intel.record_result(conn, user["id"], t, payload or {})
+        our = (payload or {}).get("our_result")
+        if our in ("won", "lost"):
+            conn.execute("UPDATE tenders SET stage=? WHERE id=?", (our, tid))
+            conn.commit()
+        return {"ok": True, "intel": intel.analyze(conn, user["id"], t)}
+    finally:
+        conn.close()
+
+
+@app.post("/api/history/upload")
+async def history_upload(file: UploadFile = File(...), user=Depends(editor_user)):
+    """CSV-выгрузка контрактов: заказчик, поставщик, НМЦК, цена контракта, участники, дата, предмет."""
+    blob = await file.read()
+    if len(blob) > 30 * 1024 * 1024:
+        raise HTTPException(400, "Файл больше 30 МБ")
+    try:
+        text = blob.decode("utf-8")
+    except UnicodeDecodeError:
+        text = blob.decode("cp1251", "ignore")
+    rows = intel.parse_history_csv(text)
+    if not rows:
+        raise HTTPException(400, "Не нашёл строк. Нужен CSV с колонками: заказчик, поставщик, НМЦК, цена контракта")
+    conn = db.connect()
+    try:
+        added = intel.add_rows(conn, rows, user["id"], "upload")
+    finally:
+        conn.close()
+    return {"ok": True, "rows": len(rows), "added": added}
 
 
 class PatchIn(BaseModel):
@@ -822,8 +1048,8 @@ def admin_create_user(data: AdminUserIn, user=Depends(admin_user)):
             raise HTTPException(409, "Пользователь с таким e-mail уже есть")
         u = db.create_user(conn, data.email, data.password, data.name or data.email,
                            role=data.role, status=data.status, company_name=data.company_name)
+        # новый клиент начинает с пустого профиля: мастер настройки откроется при первом входе
         seed_company = json.loads(json.dumps(db.DEFAULT_COMPANY, ensure_ascii=False))
-        seed_company.update(json.loads(json.dumps(db.INITIAL_COMPANY, ensure_ascii=False)))
         if data.company_name:
             seed_company["name"] = data.company_name
         conn.execute("INSERT OR REPLACE INTO company (user_id, data) VALUES (?,?)",
@@ -948,7 +1174,9 @@ def plans_public():
 def billing_get(user=Depends(current_user)):
     conn = db.connect()
     try:
-        return billing.get_billing(conn, user["id"])
+        info = billing.get_billing(conn, user["id"])
+        info["online_enabled"] = billing.provider_config(conn)["enabled"]
+        return info
     finally:
         conn.close()
 
@@ -977,19 +1205,56 @@ def billing_invoice(data: InvoiceIn, user=Depends(current_user)):
 
 @app.post("/api/billing/pay")
 def billing_pay(data: InvoiceIn, user=Depends(current_user)):
-    """Онлайн-оплата картой. Пока провайдер не подключён — сообщаем, что делать."""
     conn = db.connect()
     try:
-        cfg = billing.provider_config(conn)
-        if not cfg["enabled"]:
-            return {"ok": False, "mode": "invoice",
-                    "message": "Онлайн-оплата картой ещё не подключена. Выставьте счёт — "
-                               "доступ активируем после поступления оплаты."}
-        payment = billing.create_payment(conn, user["id"], data.plan, data.period, "card")
-        return {"ok": True, "mode": "provider", "payment": payment,
-                "message": "Платёж создан, перенаправляем на страницу оплаты провайдера."}
+        if not billing.provider_config(conn)["enabled"]:
+            return {"ok": False, "mode": "invoice", "message": "ЮKassa ещё не подключена. Выставьте счёт."}
+        try:
+            result = billing.create_online_payment(conn, user["id"], data.plan, data.period)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+        except (httpx.HTTPError, KeyError) as e:
+            raise HTTPException(502, "Не удалось создать платёж в ЮKassa. Проверьте состояние платежа перед повторной оплатой.") from e
+        return {"ok": True, **result}
     finally:
         conn.close()
+
+
+@app.post("/api/billing/payments/{payment_id}/check")
+def billing_check(payment_id: int, user=Depends(current_user)):
+    conn = db.connect()
+    try:
+        row = conn.execute("SELECT provider_id FROM payments WHERE id=? AND user_id=? AND method='card'", (payment_id, user["id"])).fetchone()
+        if not row or not row["provider_id"]:
+            raise HTTPException(404, "Платёж не найден или ещё не подтверждён провайдером")
+        try:
+            payment = billing.reconcile_payment(conn, row["provider_id"], user["id"])
+            return {"status": payment["status"]}
+        except (httpx.HTTPError, ValueError) as e:
+            raise HTTPException(502, "Не удалось проверить платёж в ЮKassa") from e
+    finally:
+        conn.close()
+
+
+@app.post("/api/billing/yookassa/webhook")
+async def yookassa_webhook(request: Request):
+    try:
+        payload = await request.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Некорректное уведомление")
+        if payload.get("event") not in ("payment.succeeded", "payment.canceled"):
+            return {"ok": True}
+        provider_id = payload["object"]["id"]
+        conn = db.connect()
+        try:
+            billing.reconcile_payment(conn, provider_id)
+        finally:
+            conn.close()
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(400, "Некорректное уведомление")
+    except httpx.HTTPError:
+        raise HTTPException(502, "Не удалось проверить платёж")
+    return {"ok": True}
 
 
 class BillingSettings(BaseModel):
@@ -998,6 +1263,8 @@ class BillingSettings(BaseModel):
     secret_key: Optional[str] = None
     company_name: Optional[str] = None
     inn: Optional[str] = None
+    public_name: Optional[str] = None
+    public_inn: Optional[str] = None
     kpp: Optional[str] = None
     address: Optional[str] = None
     account: Optional[str] = None
@@ -1029,6 +1296,14 @@ def admin_billing_put(data: BillingSettings, user=Depends(admin_user)):
     conn = db.connect()
     try:
         cur = db.get_setting(conn, "billing", 0, default={}) or {}
+        if data.public_inn is not None:
+            data.public_inn = data.public_inn.strip()
+            if data.public_inn and not re.fullmatch(r"[0-9]{10}|[0-9]{12}", data.public_inn):
+                raise HTTPException(400, "ИНН должен содержать 10 или 12 цифр")
+        if data.public_name is not None:
+            data.public_name = data.public_name.strip()
+            if len(data.public_name) > 200:
+                raise HTTPException(400, "Имя слишком длинное")
         for k, v in data.model_dump().items():
             if v is not None:
                 cur[k] = v
@@ -1492,7 +1767,22 @@ def pricing_page():
 @app.get("/privacy")
 @app.get("/terms")
 def legal_page():
-    return FileResponse(os.path.join(WEB_DIR, "legal.html"))
+    conn = db.connect()
+    try:
+        cfg = db.get_setting(conn, "billing", 0, default={}) or {}
+    finally:
+        conn.close()
+    name = str(cfg.get("public_name") or "").strip()
+    inn = str(cfg.get("public_inn") or "").strip()
+    fields = []
+    if name:
+        fields.append("<p>Исполнитель: " + html.escape(name) + "</p>")
+    if inn:
+        fields.append("<p>ИНН: " + html.escape(inn) + "</p>")
+    with open(os.path.join(WEB_DIR, "legal.html"), encoding="utf-8") as f:
+        page = f.read()
+    return HTMLResponse(page.replace("<!-- PUBLIC_REQUISITES -->", "\n".join(fields)),
+                        headers={"Cache-Control": "no-store"})
 
 
 @app.get("/robots.txt")

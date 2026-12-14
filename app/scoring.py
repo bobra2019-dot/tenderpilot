@@ -77,9 +77,52 @@ def okpd_match(codes, tender_okpd):
     return 5, f"ОКПД2 {t} вне вашей номенклатуры"
 
 
+_WORD_RE = re.compile(r"[a-zа-я0-9]+")
+_STOP = {"и", "в", "на", "для", "с", "по", "из", "от", "до", "или", "к", "у", "о", "шт", "мм", "ду", "dn", "pn", "гост"}
+
+
+def _stem(word):
+    """Грубая основа слова: отрезаем окончание, чтобы «колодки» и «колодка» совпадали."""
+    w = word.strip()
+    if len(w) <= 4:
+        return w
+    return w[:max(4, len(w) - 2)]
+
+
+def phrase_stems(phrase):
+    """Основы значимых слов фразы (без цифр, размеров и служебных слов), не больше четырёх."""
+    words = [w for w in _WORD_RE.findall(_norm(phrase)) if w not in _STOP and not w.isdigit() and len(w) > 1]
+    words = [w for w in words if not re.fullmatch(r"\d+[a-zа-я]*", w)]
+    return [_stem(w) for w in words[:4]]
+
+
+def phrase_in(phrase, hay_words):
+    """Все основы фразы встречаются среди слов текста (порядок и окончания не важны)."""
+    stems = phrase_stems(phrase)
+    if not stems:
+        return False
+    return all(any(w.startswith(st) for w in hay_words) for st in stems)
+
+
+def hay_words(text):
+    return set(_WORD_RE.findall(_norm(text)))
+
+
+def kw_hit(kw, words, hay=""):
+    """Основа слова ищется как начало слова (чтобы «шин» не находилось в «машина»).
+    Фраза из нескольких слов — все основы в тексте, порядок не важен."""
+    kw = _norm(kw).strip()
+    if not kw:
+        return False
+    if " " in kw:
+        return bool(hay and kw in hay) or phrase_in(kw, words)
+    return any(w.startswith(kw) for w in words)
+
+
 def keyword_match(keywords, tender):
     hay = _norm(" ".join([tender["title"] or "", tender["description"] or "", tender["tz_text"] or ""]))
-    hits = sorted({w for w in keywords if w and w in hay})
+    words = hay_words(hay)
+    hits = sorted({w for w in keywords if w and kw_hit(w, words, hay)})
     cat = CATEGORY_BY_ID.get(tender["category"] or "")
     cat_hit = 1 if cat and cat["id"] in hay + " " + (tender["category"] or "") else 0
     if hits:

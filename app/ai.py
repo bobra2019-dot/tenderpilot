@@ -139,11 +139,12 @@ async def call_llm(cfg, system, user, max_tokens=2600):
     kind = cfg.get("kind", "openai")
     base = (cfg.get("base_url") or "").rstrip("/")
     model = cfg.get("model")
-    key = cfg.get("api_key") or ""
+    key = (cfg.get("api_key") or "").strip()
     if not base or not model:
         raise RuntimeError("Не заданы base_url и модель в настройках ИИ")
     if not key:
         raise RuntimeError("Не задан API-ключ в настройках ИИ")
+    key = key.strip()
     timeout = httpx.Timeout(120.0, connect=15.0)
     async with httpx.AsyncClient(timeout=timeout) as client:
         if kind == "anthropic":
@@ -182,7 +183,12 @@ async def call_llm(cfg, system, user, max_tokens=2600):
                 },
             )
             if r.status_code >= 400:
-                raise RuntimeError(f"LLM вернул {r.status_code}: {r.text[:400]}")
+                hint = ""
+                if "googleapis.com" in base and r.status_code in (400, 401, 403):
+                    hint = (" — проверьте ключ: нужен ключ Gemini API из aistudio.google.com/apikey, "
+                            "без пробелов. Если ошибка про регион — сервер должен быть не в РФ.")
+                host = re.sub(r"^https?://([^/]+).*$", r"\1", base)
+                raise RuntimeError(f"LLM ({host}) вернул {r.status_code}: {r.text[:400]}{hint}")
             data = r.json()
             return data["choices"][0]["message"]["content"]
 
@@ -350,3 +356,72 @@ def normalize_analysis(data, company, tender, match, margin):
             out[k] = [x if isinstance(x, str) else json.dumps(x, ensure_ascii=False) for x in out[k]]
     out["source"] = "llm"
     return out
+
+
+# === TP_AUTORETRY v1 ===
+# Автоповтор: при 429/5xx/таймауте — повтор с паузой, затем запасная модель.
+# При 404 (модель недоступна) — сразу следующая модель.
+import asyncio as _tp_asyncio
+import os as _tp_os
+import re as _tp_re
+import time as _tp_time
+
+_tp_call_llm_orig = call_llm
+
+_TP_GEMINI_FALLBACKS = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash",
+                        "gemini-3.5-flash", "gemini-flash-latest", "gemini-3.5-flash-lite"]
+_TP_RETRY_CODES = {408, 429, 500, 502, 503, 504, 529}
+
+
+def _tp_fallbacks(cfg):
+    env = (_tp_os.environ.get("TP_LLM_FALLBACKS") or "").strip()
+    if env:
+        return [m.strip() for m in env.split(",") if m.strip()]
+    extra = cfg.get("fallback_models")
+    if isinstance(extra, str):
+        extra = [m.strip() for m in extra.split(",") if m.strip()]
+    if extra:
+        return list(extra)
+    if "generativelanguage.googleapis.com" in (cfg.get("base_url") or ""):
+        return list(_TP_GEMINI_FALLBACKS)
+    return []
+
+
+def _tp_status(exc):
+    m = _tp_re.search(r"вернул (\d{3})", str(exc))
+    return int(m.group(1)) if m else None
+
+
+async def call_llm(cfg, system, user, max_tokens=2600):
+    primary = cfg.get("model")
+    models = [primary] + [m for m in _tp_fallbacks(cfg) if m and m != primary]
+    deadline = _tp_time.monotonic() + float(_tp_os.environ.get("TP_LLM_DEADLINE", "170"))
+    last = None
+    for mi, model in enumerate(models):
+        c = dict(cfg)
+        c["model"] = model
+        for attempt in range(2):
+            try:
+                return await _tp_call_llm_orig(c, system, user, max_tokens=max_tokens)
+            except (httpx.TimeoutException, httpx.TransportError) as e:
+                last = RuntimeError(f"LLM ({model}): нет ответа ({type(e).__name__})")
+                break  # таймаут — не ждём повторно, сразу следующая модель
+            except RuntimeError as e:
+                last = e
+                code = _tp_status(e)
+                if code in _TP_RETRY_CODES:
+                    if attempt == 0 and _tp_time.monotonic() + 4 < deadline:
+                        await _tp_asyncio.sleep(3)
+                        continue
+                    break
+                if code in (400, 404) and mi + 1 < len(models) and (
+                        code == 404 or "model" in str(e).lower()):
+                    break  # модель не подходит — пробуем следующую
+                raise  # 401/403 и прочее — ошибка настроек, повтор не поможет
+            if _tp_time.monotonic() > deadline:
+                break
+        if _tp_time.monotonic() > deadline:
+            break
+    if last and len(models) > 1:
+        raise RuntimeError(f"{last} (перепробованы модели: {', '.join(models)})")
+    raise last

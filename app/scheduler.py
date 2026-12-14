@@ -4,7 +4,7 @@ import asyncio
 import json
 import os
 
-from . import db, ingest, notify
+from . import autosearch, cleanup, db, ingest, notify
 
 TASK = None
 
@@ -95,6 +95,7 @@ async def cycle_all():
 
 
 async def _loop():
+    await asyncio.sleep(int(os.environ.get("AUTOSEARCH_START_DELAY", "20")))
     while True:
         try:
             conn = db.connect()
@@ -105,6 +106,37 @@ async def _loop():
             interval = max(5, min(intervals or [60]))
         except Exception:
             interval = 3600
+        try:
+            # общий автопоиск по профилям всех клиентов (один запрос в ЕИС на уникальную фразу)
+            await autosearch.run_cycle()
+        except Exception as e:
+            conn = db.connect()
+            try:
+                ingest.log(conn, "autosearch", "error", str(e))
+            finally:
+                conn.close()
+        try:
+            conn = db.connect()
+            try:
+                interval = min(interval, int(autosearch.global_cfg(conn).get("interval_minutes") or 60))
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        try:
+            conn = db.connect()
+            try:
+                n = cleanup.auto_clean_all(conn)
+                if n:
+                    ingest.log(conn, "cleanup", "ok", f"автоочистка: удалено просроченных {n}")
+            finally:
+                conn.close()
+        except Exception as e:
+            conn = db.connect()
+            try:
+                ingest.log(conn, "cleanup", "error", str(e))
+            finally:
+                conn.close()
         try:
             await cycle_all()
         except Exception as e:

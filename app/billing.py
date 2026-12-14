@@ -7,11 +7,16 @@
 Оплата: два режима.
   1. Счёт на оплату (по умолчанию) — B2B-норма: выставляем счёт, клиент платит по реквизитам,
      администратор подтверждает поступление кнопкой. Работает сразу, без эквайринга.
-  2. Онлайн-оплата картой — включается, когда в настройках указаны ключи ЮKassa
-     (shop_id + secret_key) или другого провайдера. До этого кнопка показывает инструкцию.
+  2. Онлайн-оплата картой пока не реализована и требует отдельного подключения провайдера.
 """
 import json
+import os
 import secrets
+import uuid
+from decimal import Decimal, InvalidOperation
+from urllib.parse import urlparse
+
+import httpx
 from datetime import datetime, timedelta, timezone
 
 from . import db
@@ -88,6 +93,11 @@ def add_billing_columns(conn):
         paid_at TEXT DEFAULT '',
         note TEXT DEFAULT ''
     )""")
+    payment_cols = {r[1] for r in conn.execute("PRAGMA table_info(payments)").fetchall()}
+    for name in ("provider_id", "idempotence_key"):
+        if name not in payment_cols:
+            conn.execute(f"ALTER TABLE payments ADD COLUMN {name} TEXT DEFAULT ''")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS payments_provider_id ON payments(provider_id) WHERE provider_id != ''")
     conn.commit()
 
 
@@ -152,7 +162,7 @@ def _days_left(date_str):
 def get_billing(conn, uid):
     info = _plan_of(conn, uid)
     rows = conn.execute("SELECT * FROM payments WHERE user_id=? ORDER BY id DESC LIMIT 10", (uid,)).fetchall()
-    info["payments"] = [dict(r) for r in rows]
+    info["payments"] = [{k: v for k, v in dict(r).items() if k != "idempotence_key"} for r in rows]
     info["plans"] = [{k: v for k, v in p.items()} for p in PLANS.values()]
     return info
 
@@ -208,6 +218,8 @@ def plan_price(plan_id, period="month"):
 
 
 def create_payment(conn, uid, plan_id, period="month", method="invoice", note=""):
+    if period not in ("month", "year"):
+        raise ValueError("Некорректный период оплаты")
     if plan_id not in PLANS or plan_id in ("trial",):
         raise ValueError("Этот тариф нельзя оплатить")
     amount = plan_price(plan_id, period)
@@ -264,19 +276,113 @@ def mark_paid(conn, payment_id, uid=None):
     return dict(conn.execute("SELECT * FROM payments WHERE id=?", (payment_id,)).fetchone())
 
 
-def provider_config(conn):
-    cfg = db.get_setting(conn, "payments", 0, default={}) or {}
-    return {
-        "provider": cfg.get("provider") or "invoice",
-        "shop_id": cfg.get("shop_id") or "",
-        "secret_key": cfg.get("secret_key") or "",
-        "enabled": bool(cfg.get("shop_id") and cfg.get("secret_key")),
-        "invoice_mode": cfg.get("provider", "invoice") != "yookassa",
-    }
+def provider_config(conn=None):
+    """Credentials are read only from the server environment, never sent to the browser."""
+    shop_id = os.getenv("YOOKASSA_SHOP_ID", "").strip()
+    secret_key = os.getenv("YOOKASSA_SECRET_KEY", "").strip()
+    public_url = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
+    parsed = urlparse(public_url)
+    enabled = bool(shop_id and secret_key and parsed.scheme == "https" and parsed.netloc
+                   and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment)
+    return {"provider": "yookassa" if enabled else "invoice", "shop_id": shop_id,
+            "secret_key": secret_key, "public_url": public_url, "enabled": enabled,
+            "invoice_mode": not enabled}
+
+
+def _provider_request(method, path, **kwargs):
+    cfg = provider_config()
+    if not cfg["enabled"]:
+        raise ValueError("ЮKassa не настроена: укажите ключи и публичный HTTPS-адрес")
+    response = httpx.request(method, "https://api.yookassa.ru/v3/" + path,
+                             auth=(cfg["shop_id"], cfg["secret_key"]), timeout=15, **kwargs)
+    response.raise_for_status()
+    return response.json()
+
+
+def create_online_payment(conn, uid, plan, period):
+    if plan not in ("solo", "factory", "department"):
+        raise ValueError("Этот тариф нельзя оплатить онлайн")
+    payment = create_payment(conn, uid, plan, period, "card")
+    key = str(uuid.uuid4())
+    conn.execute("UPDATE payments SET idempotence_key=? WHERE id=?", (key, payment["id"]))
+    conn.commit()
+    cfg = provider_config()
+    payload = {"amount": {"value": f"{Decimal(str(payment['amount'])):.2f}", "currency": "RUB"},
+               "capture": True, "confirmation": {"type": "redirect", "return_url": cfg["public_url"] + "/#/billing"},
+               "description": f"TenderPilot: {PLANS[plan]['name']} ({period})",
+               "metadata": {"payment_id": str(payment["id"]), "user_id": str(uid)}}
+    result = _provider_request("POST", "payments", json=payload, headers={"Idempotence-Key": key})
+    provider_id = str(uuid.UUID(result["id"]))
+    confirmation_url = result.get("confirmation", {}).get("confirmation_url", "")
+    url = urlparse(confirmation_url)
+    if url.scheme != "https" or not url.hostname or not (url.hostname == "yookassa.ru" or url.hostname.endswith(".yookassa.ru") or url.hostname == "yoomoney.ru" or url.hostname.endswith(".yoomoney.ru")):
+        raise ValueError("ЮKassa не вернула корректную ссылку оплаты")
+    conn.execute("UPDATE payments SET provider_id=? WHERE id=?", (provider_id, payment["id"]))
+    conn.commit()
+    return {"payment_id": payment["id"], "confirmation_url": confirmation_url}
+
+
+def reconcile_payment(conn, provider_id, expected_uid=None):
+    """Never trust the notification payload: fetch and validate the payment from YooKassa."""
+    provider_id = str(uuid.UUID(provider_id))
+    remote = _provider_request("GET", "payments/" + provider_id)
+    if remote.get("id") != provider_id:
+        raise ValueError("Идентификатор платежа не совпадает")
+    metadata = remote.get("metadata") or {}
+    try:
+        local_id = int(metadata["payment_id"])
+        remote_uid = int(metadata["user_id"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Нет данных платежа")
+    # Serialize confirmation and activation so concurrent notifications cannot extend twice.
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        row = conn.execute("SELECT * FROM payments WHERE id=?", (local_id,)).fetchone()
+        if not row:
+            raise ValueError("Платёж не найден")
+        p = dict(row)
+        if (p["method"] != "card" or p["user_id"] != remote_uid or
+            (expected_uid is not None and p["user_id"] != expected_uid) or
+            (p["provider_id"] and p["provider_id"] != provider_id)):
+            raise ValueError("Платёж не соответствует счёту")
+        amount = remote.get("amount") or {}
+        try:
+            valid_amount = amount.get("currency") == "RUB" and Decimal(str(amount.get("value"))) == Decimal(str(p["amount"]))
+        except InvalidOperation:
+            valid_amount = False
+        if not valid_amount:
+            raise ValueError("Сумма платежа не совпадает")
+        if remote.get("status") == "succeeded" and remote.get("paid") is True and p["status"] == "pending":
+            if p["plan"] not in ("solo", "factory", "department") or p["period"] not in ("month", "year"):
+                raise ValueError("Некорректный тариф")
+            user = conn.execute("SELECT plan_until FROM users WHERE id=?", (p["user_id"],)).fetchone()
+            if not user:
+                raise ValueError("Пользователь не найден")
+            now = _now()
+            base = now
+            try:
+                current = datetime.fromisoformat(user["plan_until"] or "")
+                if current > now:
+                    base = current
+            except (ValueError, TypeError):
+                pass
+            until = (base + timedelta(days=365 if p["period"] == "year" else 30)).isoformat()
+            conn.execute("UPDATE users SET plan=?, plan_until=?, analyses_used=0, analyses_period=? WHERE id=?",
+                         (p["plan"], until, now.strftime("%Y-%m"), p["user_id"]))
+            conn.execute("UPDATE payments SET status='paid', paid_at=?, provider_id=? WHERE id=?",
+                         (now.isoformat(), provider_id, local_id))
+        elif remote.get("status") == "canceled" and p["status"] == "pending":
+            conn.execute("UPDATE payments SET status='canceled', provider_id=? WHERE id=?", (provider_id, local_id))
+        elif not p["provider_id"]:
+            conn.execute("UPDATE payments SET provider_id=? WHERE id=?", (provider_id, local_id))
+        conn.commit()
+        return dict(conn.execute("SELECT * FROM payments WHERE id=?", (local_id,)).fetchone())
+    except Exception:
+        conn.rollback()
+        raise
 
 
 def payment_link(conn, payment):
-    """Ссылка на оплату. Пока провайдер не настроен — None, интерфейс покажет счёт."""
     return None
 
 
