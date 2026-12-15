@@ -97,6 +97,8 @@ def add_billing_columns(conn):
     for name in ("provider_id", "idempotence_key"):
         if name not in payment_cols:
             conn.execute(f"ALTER TABLE payments ADD COLUMN {name} TEXT DEFAULT ''")
+    if "test_mode" not in payment_cols:
+        conn.execute("ALTER TABLE payments ADD COLUMN test_mode INTEGER NOT NULL DEFAULT 0")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS payments_provider_id ON payments(provider_id) WHERE provider_id != ''")
     conn.commit()
 
@@ -268,6 +270,8 @@ def mark_paid(conn, payment_id, uid=None):
     if not row:
         raise ValueError("Счёт не найден")
     p = dict(row)
+    if p.get("test_mode"):
+        raise ValueError("Тестовый платёж нельзя подтвердить вручную")
     if p["status"] == "paid":
         return p
     conn.execute("UPDATE payments SET status='paid', paid_at=? WHERE id=?", (_now().isoformat(), payment_id))
@@ -284,7 +288,9 @@ def provider_config(conn=None):
     parsed = urlparse(public_url)
     enabled = bool(shop_id and secret_key and parsed.scheme == "https" and parsed.netloc
                    and not parsed.username and not parsed.password and not parsed.query and not parsed.fragment)
+    test_mode = os.getenv("YOOKASSA_TEST_MODE", "false").strip().lower() in ("1", "true", "yes")
     return {"provider": "yookassa" if enabled else "invoice", "shop_id": shop_id,
+            "test_mode": test_mode,
             "secret_key": secret_key, "public_url": public_url, "enabled": enabled,
             "invoice_mode": not enabled}
 
@@ -302,9 +308,10 @@ def _provider_request(method, path, **kwargs):
 def create_online_payment(conn, uid, plan, period):
     if plan not in ("solo", "factory", "department"):
         raise ValueError("Этот тариф нельзя оплатить онлайн")
+    cfg = provider_config()
     payment = create_payment(conn, uid, plan, period, "card")
     key = str(uuid.uuid4())
-    conn.execute("UPDATE payments SET idempotence_key=? WHERE id=?", (key, payment["id"]))
+    conn.execute("UPDATE payments SET idempotence_key=?, test_mode=? WHERE id=?", (key, int(cfg["test_mode"]), payment["id"]))
     conn.commit()
     cfg = provider_config()
     payload = {"amount": {"value": f"{Decimal(str(payment['amount'])):.2f}", "currency": "RUB"},
@@ -312,6 +319,8 @@ def create_online_payment(conn, uid, plan, period):
                "description": f"TenderPilot: {PLANS[plan]['name']} ({period})",
                "metadata": {"payment_id": str(payment["id"]), "user_id": str(uid)}}
     result = _provider_request("POST", "payments", json=payload, headers={"Idempotence-Key": key})
+    if result.get("test") is not cfg["test_mode"]:
+        raise ValueError("Режим магазина ЮKassa не совпадает с настройками; оплата не начата")
     provider_id = str(uuid.UUID(result["id"]))
     confirmation_url = result.get("confirmation", {}).get("confirmation_url", "")
     url = urlparse(confirmation_url)
@@ -345,6 +354,8 @@ def reconcile_payment(conn, provider_id, expected_uid=None):
             (expected_uid is not None and p["user_id"] != expected_uid) or
             (p["provider_id"] and p["provider_id"] != provider_id)):
             raise ValueError("Платёж не соответствует счёту")
+        if remote.get("test") is not bool(p["test_mode"]):
+            raise ValueError("Режим магазина не соответствует платежу")
         amount = remote.get("amount") or {}
         try:
             valid_amount = amount.get("currency") == "RUB" and Decimal(str(amount.get("value"))) == Decimal(str(p["amount"]))
@@ -353,6 +364,11 @@ def reconcile_payment(conn, provider_id, expected_uid=None):
         if not valid_amount:
             raise ValueError("Сумма платежа не совпадает")
         if remote.get("status") == "succeeded" and remote.get("paid") is True and p["status"] == "pending":
+            if p["test_mode"]:
+                conn.execute("UPDATE payments SET status='paid', paid_at=?, provider_id=? WHERE id=?",
+                             (_now().isoformat(), provider_id, local_id))
+                conn.commit()
+                return dict(conn.execute("SELECT * FROM payments WHERE id=?", (local_id,)).fetchone())
             if p["plan"] not in ("solo", "factory", "department") or p["period"] not in ("month", "year"):
                 raise ValueError("Некорректный тариф")
             user = conn.execute("SELECT plan_until FROM users WHERE id=?", (p["user_id"],)).fetchone()

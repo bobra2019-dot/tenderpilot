@@ -1165,7 +1165,7 @@ def plans_public():
     }
     return {
         "plans": list(billing.PLANS.values()),
-        "payment": {"invoice": True, "card": pay_cfg["enabled"], "provider": pay_cfg["provider"]},
+        "payment": {"invoice": True, "card": pay_cfg["enabled"] and not pay_cfg["test_mode"], "provider": pay_cfg["provider"]},
         "contact": contact,
     }
 
@@ -1175,7 +1175,9 @@ def billing_get(user=Depends(current_user)):
     conn = db.connect()
     try:
         info = billing.get_billing(conn, user["id"])
-        info["online_enabled"] = billing.provider_config(conn)["enabled"]
+        cfg = billing.provider_config(conn)
+        info["test_mode"] = cfg["test_mode"] and user.get("role") == "owner"
+        info["online_enabled"] = cfg["enabled"] and (not cfg["test_mode"] or user.get("role") == "owner")
         return info
     finally:
         conn.close()
@@ -1207,8 +1209,11 @@ def billing_invoice(data: InvoiceIn, user=Depends(current_user)):
 def billing_pay(data: InvoiceIn, user=Depends(current_user)):
     conn = db.connect()
     try:
-        if not billing.provider_config(conn)["enabled"]:
+        cfg = billing.provider_config(conn)
+        if not cfg["enabled"]:
             return {"ok": False, "mode": "invoice", "message": "ЮKassa ещё не подключена. Выставьте счёт."}
+        if cfg["test_mode"] and user.get("role") != "owner":
+            raise HTTPException(403, "Тестирование доступно только администратору")
         try:
             result = billing.create_online_payment(conn, user["id"], data.plan, data.period)
         except ValueError as e:
@@ -1229,7 +1234,7 @@ def billing_check(payment_id: int, user=Depends(current_user)):
             raise HTTPException(404, "Платёж не найден или ещё не подтверждён провайдером")
         try:
             payment = billing.reconcile_payment(conn, row["provider_id"], user["id"])
-            return {"status": payment["status"]}
+            return {"status": payment["status"], "test_mode": bool(payment["test_mode"])}
         except (httpx.HTTPError, ValueError) as e:
             raise HTTPException(502, "Не удалось проверить платёж в ЮKassa") from e
     finally:

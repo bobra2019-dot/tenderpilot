@@ -40,6 +40,14 @@ class ServerMergeTests(unittest.TestCase):
                     self.assertEqual(client.put('/api/admin/billing', json={'public_inn': 'bad'}).status_code, 400)
                     self.assertEqual(client.put('/api/admin/billing', json={'public_inn': '', 'public_name': ''}).status_code, 200)
                     self.assertNotIn('123456789012', client.get('/legal').text)
+                    with patch.dict(os.environ, {'YOOKASSA_TEST_MODE': 'true', 'YOOKASSA_SHOP_ID': '1',
+                                                 'YOOKASSA_SECRET_KEY': 'secret', 'PUBLIC_URL': 'https://example.ru'}):
+                        self.assertFalse(client.get('/api/plans').json()['payment']['card'])
+                        main.app.dependency_overrides[main.current_user] = lambda: {'id': 1, 'role': 'manager'}
+                        self.assertFalse(client.get('/api/billing').json()['online_enabled'])
+                        self.assertEqual(client.post('/api/billing/pay', json={'plan': 'solo'}).status_code, 403)
+                        main.app.dependency_overrides[main.current_user] = lambda: {'id': 1, 'role': 'owner'}
+                        self.assertTrue(client.get('/api/billing').json()['online_enabled'])
                     tid = search.json()['items'][0]['id']
                     self.assertEqual(client.get(f'/api/tenders/{tid}/intel').status_code, 200)
             finally:

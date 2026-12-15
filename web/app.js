@@ -1540,7 +1540,7 @@ async function renderBilling() {
   const barColor = usedPct >= 100 ? 'var(--bad)' : usedPct >= 80 ? '#d97706' : 'var(--ok)';
   content.innerHTML = `
   <div class="page-head">
-    <div><h2>Тариф и оплата</h2><p>Подписка, лимит разборов и счета на оплату</p></div>
+    <div><h2>Тариф и оплата</h2><p>Подписка, лимит разборов и счета на оплату</p>${b.test_mode ? '<p style="color:#b45309;font-weight:700">Тестовый режим ЮKassa: только для администратора, тариф не активируется.</p>' : ''}</div>
     <div class="spacer"></div>
     <span class="pill" style="background:${b.expired ? '#fdeaea' : 'var(--brand-soft)'};color:${b.expired ? 'var(--bad)' : 'var(--brand)'};font-size:12.5px;padding:6px 12px">
       ${b.expired ? 'Подписка не активна' : 'Тариф «' + esc(b.plan.name) + '» действует'}</span>
@@ -1589,7 +1589,7 @@ async function renderBilling() {
             <td class="tiny">${esc(p.plan)} · ${p.period === 'year' ? 'год' : 'месяц'}</td>
             <td class="num">${money(p.amount)}</td>
             <td><span class="pill" style="background:${p.status === 'paid' ? '#e7f7ee' : '#fff4e0'};color:${p.status === 'paid' ? 'var(--ok)' : '#b26a00'}">${p.status === 'paid' ? 'оплачен' : p.status === 'canceled' ? 'отменён' : 'ожидает оплаты'}</span></td>
-            <td class="tiny muted">${p.status === 'paid' ? 'доступ активен' : p.method === 'card' && p.status === 'pending' && p.provider_id ? `<button class="btn sm" data-check-payment="${p.id}">Проверить оплату</button>` : p.method === 'card' ? 'ЮKassa' : 'счёт выставлен'}</td></tr>`).join('')
+            <td class="tiny muted">${p.status === 'paid' ? (p.test_mode ? 'тест: тариф не изменён' : 'доступ активен') : p.method === 'card' && p.status === 'pending' && p.provider_id ? `<button class="btn sm" data-check-payment="${p.id}">Проверить оплату</button>` : p.method === 'card' ? 'ЮKassa' : 'счёт выставлен'}</td></tr>`).join('')
             : '<tr><td colspan="5"><div class="empty">Счетов пока нет</div></td></tr>'}</tbody>
         </table></div>
       </div>
@@ -1608,7 +1608,7 @@ async function renderBilling() {
     btn.disabled = true;
     try {
       const result = await api('/billing/payments/' + btn.dataset.checkPayment + '/check', {method:'POST'});
-      toast(result.status === 'paid' ? 'Оплата подтверждена, тариф активирован' : result.status === 'canceled' ? 'Платёж отменён' : 'Платёж ещё не подтверждён');
+      toast(result.status === 'paid' ? (result.test_mode ? 'Тестовый платёж подтверждён, тариф не изменён' : 'Оплата подтверждена, тариф активирован') : result.status === 'canceled' ? 'Платёж отменён' : 'Платёж ещё не подтверждён');
       await renderBilling();
     } catch (e) { toast(e.message, 'err'); btn.disabled = false; }
   }));
